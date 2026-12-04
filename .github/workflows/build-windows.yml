@@ -65,6 +65,13 @@ jobs:
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --no-run
           New-Item -ItemType Directory -Force -Path "src-tauri/target/debug/deps" | Out-Null
+          $ortCache = Join-Path $env:LOCALAPPDATA "ort.pyke.io/dfbin/x86_64-pc-windows-msvc"
+          if (Test-Path $ortCache) {
+            Get-ChildItem -Path $ortCache -Recurse -Filter "*.dll" | ForEach-Object {
+              Copy-Item $_.FullName -Destination "src-tauri/target/debug/" -Force
+              Copy-Item $_.FullName -Destination "src-tauri/target/debug/deps/" -Force
+            }
+          }
           Get-ChildItem -Path "src-tauri/target/debug" -Filter "*.dll" -ErrorAction SilentlyContinue |
             Copy-Item -Destination "src-tauri/target/debug/deps/" -Force
           $env:JARVIS_MODELS_DIR = "$PWD\models"
@@ -88,8 +95,11 @@ jobs:
 
           Get-ChildItem -Path "src-tauri/target/release" -Filter "*.dll" -ErrorAction SilentlyContinue |
             Copy-Item -Destination $pkgDir -Force
-          if (-not (Get-ChildItem -Path $pkgDir -Filter "onnxruntime*.dll")) {
-            Get-ChildItem -Path "src-tauri/target/release/deps" -Filter "onnxruntime*.dll" -ErrorAction SilentlyContinue |
+          Get-ChildItem -Path "src-tauri/target/release/deps" -Filter "*.dll" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $pkgDir -Force
+          $ortCache = Join-Path $env:LOCALAPPDATA "ort.pyke.io/dfbin/x86_64-pc-windows-msvc"
+          if (Test-Path $ortCache) {
+            Get-ChildItem -Path $ortCache -Recurse -Filter "*.dll" |
               Copy-Item -Destination $pkgDir -Force
           }
 
