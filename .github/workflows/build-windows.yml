@@ -56,6 +56,35 @@ jobs:
             }
           }
 
+      - name: Cache pure-CPU ONNX Runtime (win-x64 1.22.1)
+        uses: actions/cache@v4
+        with:
+          path: ort-runtime
+          key: ort-cpu-win-x64-1.22.1-v1
+
+      - name: Download pure-CPU ONNX Runtime if needed
+        run: |
+          $dlls = @(
+            "ort-runtime/onnxruntime.dll",
+            "ort-runtime/onnxruntime_providers_shared.dll"
+          )
+          $missing = $dlls | Where-Object { -not (Test-Path $_) }
+          if ($missing.Count -gt 0) {
+            $zipPath = Join-Path $env:RUNNER_TEMP "onnxruntime.zip"
+            $extractDir = Join-Path $env:RUNNER_TEMP "ort-whl"
+            if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path "ort-runtime" | Out-Null
+            Invoke-WebRequest -Uri "https://files.pythonhosted.org/packages/de/90/d6a1eb9b47e66a18afe7d1cf7cf0b2ef966ffa6f44d9f32d94c2be2860fb/onnxruntime-1.22.1-cp310-cp310-win_amd64.whl" -OutFile $zipPath
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            Copy-Item (Join-Path $extractDir "onnxruntime/capi/onnxruntime.dll") -Destination "ort-runtime/" -Force
+            Copy-Item (Join-Path $extractDir "onnxruntime/capi/onnxruntime_providers_shared.dll") -Destination "ort-runtime/" -Force
+          }
+          foreach ($f in $dlls) {
+            if (-not (Test-Path $f)) {
+              throw "Missing required ONNX Runtime file: $f"
+            }
+          }
+
       - name: Install frontend dependencies and build H5
         run: |
           npm ci
@@ -63,25 +92,14 @@ jobs:
 
       - name: Run Rust unit and OCR engine tests
         run: |
-          cargo test --manifest-path src-tauri/Cargo.toml --no-run
-          New-Item -ItemType Directory -Force -Path "src-tauri/target/debug/deps" | Out-Null
-          $ortCache = Join-Path $env:LOCALAPPDATA "ort.pyke.io/dfbin/x86_64-pc-windows-msvc"
-          if (Test-Path $ortCache) {
-            Get-ChildItem -Path $ortCache -Recurse -Filter "*.dll" | ForEach-Object {
-              Copy-Item $_.FullName -Destination "src-tauri/target/debug/" -Force
-              Copy-Item $_.FullName -Destination "src-tauri/target/debug/deps/" -Force
-            }
-          }
-          Get-ChildItem -Path "src-tauri/target/debug" -Filter "*.dll" -ErrorAction SilentlyContinue |
-            Copy-Item -Destination "src-tauri/target/debug/deps/" -Force
+          $env:ORT_DYLIB_PATH = "$PWD\ort-runtime\onnxruntime.dll"
           $env:JARVIS_MODELS_DIR = "$PWD\models"
-          $env:PATH = "$PWD\src-tauri\target\debug;$PWD\src-tauri\target\debug\deps;$env:PATH"
           cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
 
       - name: Build Tauri release executable
         run: npx tauri build --no-bundle
 
-      - name: Package portable Windows archive
+      - name: Package portable Windows archive and audit PE imports
         run: |
           $pkgDir = "dist-portable/rust-jarvis-win-x64"
           $modelsOut = Join-Path $pkgDir "models"
@@ -92,18 +110,66 @@ jobs:
             throw "Release executable not found: $exePath"
           }
           Copy-Item $exePath -Destination $pkgDir -Force
+          Copy-Item "ort-runtime/onnxruntime.dll" -Destination $pkgDir -Force
+          Copy-Item "ort-runtime/onnxruntime_providers_shared.dll" -Destination $pkgDir -Force
+          Copy-Item "models/*.onnx" -Destination $modelsOut -Force
 
-          Get-ChildItem -Path "src-tauri/target/release" -Filter "*.dll" -ErrorAction SilentlyContinue |
-            Copy-Item -Destination $pkgDir -Force
-          Get-ChildItem -Path "src-tauri/target/release/deps" -Filter "*.dll" -ErrorAction SilentlyContinue |
-            Copy-Item -Destination $pkgDir -Force
-          $ortCache = Join-Path $env:LOCALAPPDATA "ort.pyke.io/dfbin/x86_64-pc-windows-msvc"
-          if (Test-Path $ortCache) {
-            Get-ChildItem -Path $ortCache -Recurse -Filter "*.dll" |
-              Copy-Item -Destination $pkgDir -Force
+          $auditScript = @'
+          import struct
+
+          def list_pe_imports(path):
+              pe = open(path, "rb").read()
+              e_lfanew = struct.unpack_from("<I", pe, 0x3C)[0]
+              assert pe[e_lfanew:e_lfanew+4] == b"PE\0\0", f"Not PE: {path}"
+              num_sec = struct.unpack_from("<H", pe, e_lfanew + 6)[0]
+              opt_size = struct.unpack_from("<H", pe, e_lfanew + 20)[0]
+              opt_off = e_lfanew + 24
+              magic = struct.unpack_from("<H", pe, opt_off)[0]
+              assert magic == 0x20B, f"Not PE32+: {path}"
+              imp_rva, _ = struct.unpack_from("<II", pe, opt_off + 112 + 8)
+              sections = []
+              sec_off = opt_off + opt_size
+              for i in range(num_sec):
+                  off = sec_off + i * 40
+                  vsize, vaddr, rsize, roff = struct.unpack_from("<IIII", pe, off + 8)
+                  sections.append((vaddr, max(vsize, rsize), roff))
+              def rva_to_off(rva):
+                  for vaddr, size, roff in sections:
+                      if vaddr <= rva < vaddr + size:
+                          return roff + (rva - vaddr)
+                  return None
+              def read_cstr(rva):
+                  off = rva_to_off(rva)
+                  end = pe.index(b"\0", off)
+                  return pe[off:end].decode("ascii", errors="replace")
+              imports = []
+              if imp_rva:
+                  off = rva_to_off(imp_rva)
+                  while True:
+                      _, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", pe, off)
+                      if name_rva == 0 and first_thunk == 0:
+                          break
+                      imports.append(read_cstr(name_rva))
+                      off += 20
+              return imports
+
+          forbidden = {"dxcore.dll", "d3d12.dll", "directml.dll"}
+          for target in [
+              "dist-portable/rust-jarvis-win-x64/rust-jarvis.exe",
+              "dist-portable/rust-jarvis-win-x64/onnxruntime.dll",
+          ]:
+              imps = list_pe_imports(target)
+              print(f"PE imports for {target}: {imps}")
+              bad = [i for i in imps if i.lower() in forbidden]
+              if bad:
+                  raise RuntimeError(f"Forbidden GPU/Win10-1903 DLL imports in {target}: {bad}")
+          print("PE import audit passed: zero dxcore/d3d12/DirectML dependencies.")
+          '@
+          $auditScript | python -
+          if ($LASTEXITCODE -ne 0) {
+            throw "PE import audit failed with exit code $LASTEXITCODE"
           }
 
-          Copy-Item "models/*.onnx" -Destination $modelsOut -Force
           Get-ChildItem -Recurse $pkgDir | Select-Object FullName, Length
 
           Compress-Archive -Path "$pkgDir/*" -DestinationPath "dist-portable/rust-jarvis-win-x64.zip" -Force

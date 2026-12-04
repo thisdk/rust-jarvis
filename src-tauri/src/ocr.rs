@@ -78,6 +78,39 @@ pub fn crop_roi(img: &RgbImage, roi: &RoiConfig) -> RgbImage {
     image::imageops::crop_imm(img, x, y, w, h).to_image()
 }
 
+fn ensure_onnxruntime_available() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                if Path::new(trimmed).is_file() {
+                    return Ok(());
+                }
+                return Err(format!("找不到指定的 onnxruntime.dll: {trimmed}"));
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                candidates.push(exe_dir.join("onnxruntime.dll"));
+            }
+        }
+        candidates.push(PathBuf::from("onnxruntime.dll"));
+
+        if candidates.iter().any(|p| p.is_file()) {
+            return Ok(());
+        }
+
+        return Err("找不到 onnxruntime.dll，请将压缩包完整解压到同一目录后再运行".to_string());
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
 /// PaddleOCR ONNX inference wrapper dedicated to the monitor background thread.
 pub struct OcrEngine {
     lite: OcrLite,
@@ -85,6 +118,7 @@ pub struct OcrEngine {
 
 impl OcrEngine {
     pub fn new() -> Result<Self, String> {
+        ensure_onnxruntime_available()?;
         let dir = find_models_dir()?;
         let det_path = dir.join(DET_MODEL_FILE);
         let cls_path = dir.join(CLS_MODEL_FILE);
