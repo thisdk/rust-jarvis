@@ -16,12 +16,12 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
-use crate::alarm::AlarmController;
+use crate::alarm::{AlarmController, AlarmKind};
 use crate::models::{
-    CaptureModePreference, MonitorState, MonitorStatus, RoiConfig, WindowInfo,
+    CaptureModePreference, MonitorState, MonitorStatus, PreviewTarget, RoiConfig, WindowInfo,
 };
 use crate::ocr::{crop_roi, OcrEngine};
-use crate::parser::MegaphoneTracker;
+use crate::parser::{ChatTracker, MegaphoneTracker};
 use crate::win32::capture::{capture_client_print_window, WgcSession};
 use crate::win32::window::{enumerate_visible_windows, query_window_info, start_cursor_picker};
 
@@ -29,9 +29,12 @@ struct MonitorControl {
     target_hwnd: Option<isize>,
     target_generation: u64,
     roi: RoiConfig,
+    chat_roi: RoiConfig,
     preview_enabled: bool,
+    preview_target: PreviewTarget,
     capture_mode: CaptureModePreference,
     sound_enabled: bool,
+    chat_sound_enabled: bool,
 }
 
 impl Default for MonitorControl {
@@ -40,9 +43,12 @@ impl Default for MonitorControl {
             target_hwnd: None,
             target_generation: 0,
             roi: RoiConfig::default(),
+            chat_roi: RoiConfig::default_chat(),
             preview_enabled: false,
+            preview_target: PreviewTarget::Megaphone,
             capture_mode: CaptureModePreference::Auto,
             sound_enabled: false,
+            chat_sound_enabled: false,
         }
     }
 }
@@ -127,6 +133,7 @@ fn bind_window(
     if let Ok(mut snap) = state.snapshot.lock() {
         snap.window = query_window_info(hwnd);
         snap.megaphone = None;
+        snap.chat_messages.clear();
         snap.last_error = None;
         if snap.engine_ready {
             snap.status = MonitorStatus::Monitoring;
@@ -145,6 +152,7 @@ fn unbind_window(app: AppHandle, state: State<'_, Arc<AppState>>) {
     if let Ok(mut snap) = state.snapshot.lock() {
         snap.window = None;
         snap.megaphone = None;
+        snap.chat_messages.clear();
         snap.capture_backend.clear();
         snap.fps = 0.0;
         snap.ocr_ms = 0;
@@ -169,6 +177,29 @@ fn set_roi(roi: RoiConfig, app: AppHandle, state: State<'_, Arc<AppState>>) {
     }
     if let Ok(mut snap) = state.snapshot.lock() {
         snap.roi = clamped;
+        let _ = app.emit("monitor-state", snap.clone());
+    }
+}
+
+#[tauri::command]
+fn set_chat_roi(roi: RoiConfig, app: AppHandle, state: State<'_, Arc<AppState>>) {
+    let clamped = roi.clamped();
+    if let Ok(mut ctrl) = state.control.lock() {
+        ctrl.chat_roi = clamped;
+    }
+    if let Ok(mut snap) = state.snapshot.lock() {
+        snap.chat_roi = clamped;
+        let _ = app.emit("monitor-state", snap.clone());
+    }
+}
+
+#[tauri::command]
+fn set_preview_target(target: PreviewTarget, app: AppHandle, state: State<'_, Arc<AppState>>) {
+    if let Ok(mut ctrl) = state.control.lock() {
+        ctrl.preview_target = target;
+    }
+    if let Ok(mut snap) = state.snapshot.lock() {
+        snap.preview_target = target;
         let _ = app.emit("monitor-state", snap.clone());
     }
 }
@@ -209,11 +240,28 @@ fn set_sound_enabled(enabled: bool, app: AppHandle, state: State<'_, Arc<AppStat
         ctrl.sound_enabled = enabled;
     }
     if !enabled {
-        state.alarm.stop();
+        state.alarm.stop_kind(AlarmKind::Megaphone);
     }
     if let Ok(mut snap) = state.snapshot.lock() {
         snap.sound_enabled = enabled;
         snap.alarm_ringing = state.alarm.is_ringing();
+        snap.alarm_kind = state.alarm.active_kind().map(|k| k.as_str().to_string());
+        let _ = app.emit("monitor-state", snap.clone());
+    }
+}
+
+#[tauri::command]
+fn set_chat_sound_enabled(enabled: bool, app: AppHandle, state: State<'_, Arc<AppState>>) {
+    if let Ok(mut ctrl) = state.control.lock() {
+        ctrl.chat_sound_enabled = enabled;
+    }
+    if !enabled {
+        state.alarm.stop_kind(AlarmKind::Chat);
+    }
+    if let Ok(mut snap) = state.snapshot.lock() {
+        snap.chat_sound_enabled = enabled;
+        snap.alarm_ringing = state.alarm.is_ringing();
+        snap.alarm_kind = state.alarm.active_kind().map(|k| k.as_str().to_string());
         let _ = app.emit("monitor-state", snap.clone());
     }
 }
@@ -223,6 +271,7 @@ fn stop_alarm(app: AppHandle, state: State<'_, Arc<AppState>>) {
     state.alarm.stop();
     if let Ok(mut snap) = state.snapshot.lock() {
         snap.alarm_ringing = false;
+        snap.alarm_kind = None;
         let _ = app.emit("monitor-state", snap.clone());
     }
 }
@@ -273,6 +322,7 @@ fn start_window_pick(
             if let Ok(mut snap) = shared_state.snapshot.lock() {
                 snap.window = query_window_info(target_hwnd);
                 snap.megaphone = None;
+                snap.chat_messages.clear();
                 snap.last_error = None;
                 if snap.engine_ready {
                     snap.status = MonitorStatus::Monitoring;
@@ -308,6 +358,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
         }
 
         let mut tracker = MegaphoneTracker::new(2, 3);
+        let mut chat_tracker = ChatTracker::default();
         let mut wgc_session: Option<WgcSession> = None;
         let mut wgc_failed_for_gen = false;
         let mut active_generation: u64 = u64::MAX;
@@ -317,15 +368,28 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
 
         loop {
             let tick_start = Instant::now();
-            let (target_hwnd, generation, roi, preview_enabled, capture_mode, sound_enabled) = {
+            let (
+                target_hwnd,
+                generation,
+                roi,
+                chat_roi,
+                preview_enabled,
+                preview_target,
+                capture_mode,
+                sound_enabled,
+                chat_sound_enabled,
+            ) = {
                 let ctrl = state.control.lock().unwrap();
                 (
                     ctrl.target_hwnd,
                     ctrl.target_generation,
                     ctrl.roi,
+                    ctrl.chat_roi,
                     ctrl.preview_enabled,
+                    ctrl.preview_target,
                     ctrl.capture_mode,
                     ctrl.sound_enabled,
+                    ctrl.chat_sound_enabled,
                 )
             };
 
@@ -333,7 +397,10 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 if let Some(old) = wgc_session.take() {
                     old.stop();
                 }
-                tracker.clear();
+                if target_hwnd != active_hwnd {
+                    tracker.clear();
+                    chat_tracker.clear();
+                }
                 wgc_failed_for_gen = false;
                 active_generation = generation;
                 active_hwnd = target_hwnd;
@@ -344,10 +411,14 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 engine_ready: engine.is_some(),
                 engine_error: engine_error.clone(),
                 roi,
+                chat_roi,
                 preview_enabled,
+                preview_target,
                 capture_mode,
                 sound_enabled,
+                chat_sound_enabled,
                 alarm_ringing: state.alarm.is_ringing(),
+                alarm_kind: state.alarm.active_kind().map(|k| k.as_str().to_string()),
                 ..Default::default()
             };
 
@@ -363,6 +434,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
             }
 
             let Some(hwnd) = target_hwnd else {
+                chat_tracker.clear();
                 snap.status = MonitorStatus::Unbound;
                 emit_snapshot(&app, &state, snap);
                 std::thread::sleep(Duration::from_millis(250));
@@ -374,6 +446,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     old.stop();
                 }
                 tracker.clear();
+                chat_tracker.clear();
                 snap.status = MonitorStatus::WindowClosed;
                 snap.last_error = Some("目标窗口已关闭".to_string());
                 emit_snapshot(&app, &state, snap);
@@ -383,6 +456,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
 
             if win_info.is_minimized || win_info.client_width == 0 || win_info.client_height == 0 {
                 tracker.clear();
+                chat_tracker.clear();
                 snap.status = MonitorStatus::Minimized;
                 snap.window = Some(win_info);
                 emit_snapshot(&app, &state, snap);
@@ -440,12 +514,12 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
 
             match captured {
                 Ok((client_img, backend_name)) => {
-                    let roi_img = crop_roi(&client_img, &roi);
+                    let mega_roi_img = crop_roi(&client_img, &roi);
+                    let chat_roi_img = crop_roi(&client_img, &chat_roi);
                     let ocr_start = Instant::now();
-                    let ocr_res = engine
-                        .as_mut()
-                        .expect("engine checked above")
-                        .recognize_megaphone(&roi_img);
+                    let engine_ref = engine.as_mut().expect("engine checked above");
+                    let ocr_res = engine_ref.recognize_megaphone(&mega_roi_img);
+                    let chat_res = engine_ref.recognize_chat_lines(&chat_roi_img);
                     let ocr_ms = ocr_start.elapsed().as_millis() as u64;
 
                     let dt = last_tick_at.elapsed().as_secs_f32().max(0.05);
@@ -462,7 +536,11 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     snap.fps = ema_fps;
                     snap.ocr_ms = ocr_ms;
                     if preview_enabled {
-                        snap.preview_jpeg_base64 = encode_preview_jpeg_base64(&roi_img);
+                        let preview_img = match preview_target {
+                            PreviewTarget::Megaphone => &mega_roi_img,
+                            PreviewTarget::Chat => &chat_roi_img,
+                        };
+                        snap.preview_jpeg_base64 = encode_preview_jpeg_base64(preview_img);
                     }
 
                     match ocr_res {
@@ -470,8 +548,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                             let update = tracker.update(detected);
                             snap.megaphone = update.current;
                             if update.is_new_alert && sound_enabled {
-                                state.alarm.trigger_20s();
-                                snap.alarm_ringing = true;
+                                state.alarm.trigger_megaphone_20s();
                             }
                         }
                         Err(err) => {
@@ -479,9 +556,29 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                             snap.megaphone = tracker.current().cloned();
                         }
                     }
+
+                    match chat_res {
+                        Ok(lines) => {
+                            let chat_update = chat_tracker.update(lines);
+                            snap.chat_messages = chat_update.messages;
+                            if chat_update.new_count > 0 && chat_sound_enabled {
+                                state.alarm.trigger_chat_2s();
+                            }
+                        }
+                        Err(err) => {
+                            if snap.last_error.is_none() {
+                                snap.last_error = Some(err);
+                            }
+                            snap.chat_messages = chat_tracker.messages();
+                        }
+                    }
+
+                    snap.alarm_ringing = state.alarm.is_ringing();
+                    snap.alarm_kind = state.alarm.active_kind().map(|k| k.as_str().to_string());
                 }
                 Err(err) => {
                     tracker.clear();
+                    chat_tracker.clear();
                     snap.status = MonitorStatus::Error;
                     snap.last_error = Some(err);
                 }
@@ -534,6 +631,7 @@ pub fn run() {
                         st.alarm.stop();
                         if let Ok(mut snap) = st.snapshot.lock() {
                             snap.alarm_ringing = false;
+                            snap.alarm_kind = None;
                             let _ = app.emit("monitor-state", snap.clone());
                         };
                     }
@@ -580,9 +678,12 @@ pub fn run() {
             bind_window,
             unbind_window,
             set_roi,
+            set_chat_roi,
             set_preview_enabled,
+            set_preview_target,
             set_capture_mode,
             set_sound_enabled,
+            set_chat_sound_enabled,
             stop_alarm,
             start_window_pick,
         ])

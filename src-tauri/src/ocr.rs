@@ -5,7 +5,7 @@ use image::RgbImage;
 use paddle_ocr_rs::ocr_lite::OcrLite;
 
 use crate::models::{MegaphoneMessage, RoiConfig};
-use crate::parser::{parse_megaphone_blocks, DetectedBlock};
+use crate::parser::{parse_chat_lines, parse_megaphone_blocks, DetectedBlock};
 
 const DET_MODEL_FILE: &str = "ch_PP-OCRv5_mobile_det.onnx";
 const CLS_MODEL_FILE: &str = "ch_ppocr_mobile_v2.0_cls_infer.onnx";
@@ -140,6 +140,12 @@ impl OcrEngine {
     pub fn recognize_megaphone(&mut self, roi_img: &RgbImage) -> Result<Option<MegaphoneMessage>, String> {
         let blocks = self.detect_blocks(roi_img)?;
         Ok(parse_megaphone_blocks(&blocks))
+    }
+
+    /// Runs OCR on the bottom-left chat ROI and returns ordered visible chat lines.
+    pub fn recognize_chat_lines(&mut self, roi_img: &RgbImage) -> Result<Vec<String>, String> {
+        let blocks = self.detect_blocks(roi_img)?;
+        Ok(parse_chat_lines(&blocks))
     }
 
     pub fn detect_blocks(&mut self, roi_img: &RgbImage) -> Result<Vec<DetectedBlock>, String> {

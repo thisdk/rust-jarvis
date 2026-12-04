@@ -3,5 +3,6 @@
 /src-tauri/target
 /models
 /test_assets
+/test_png
 *.log
 .DS_Store

@@ -86,18 +86,42 @@
         </div>
       </header>
 
-      <main class="stage-wrap">
-        <section id="megaphone-card" class="megaphone-card hidden">
-          <div class="megaphone-head">
-            <span id="megaphone-sender" class="sender-badge"></span>
-            <button id="copy-btn" type="button" class="copy-btn" title="复制文案">复制</button>
+      <main class="stage-stack">
+        <section class="panel-card megaphone-panel">
+          <div class="panel-header">
+            <span class="panel-title">地图喇叭</span>
+            <label class="sound-toggle" title="检测到新喇叭后连续“嘀嘀嘀”提示 20 秒">
+              <input id="sound-toggle" type="checkbox" />
+              <span>提示音 20s</span>
+            </label>
           </div>
-          <div id="megaphone-content" class="megaphone-content"></div>
+          <div class="megaphone-body">
+            <section id="megaphone-card" class="megaphone-card hidden">
+              <div class="megaphone-head">
+                <span id="megaphone-sender" class="sender-badge"></span>
+                <button id="copy-btn" type="button" class="copy-btn" title="复制文案">复制</button>
+              </div>
+              <div id="megaphone-content" class="megaphone-content"></div>
+            </section>
+
+            <div id="stage-hint" class="stage-hint">
+              按住左上角准星并拖动到游戏窗口松开以绑定
+            </div>
+          </div>
         </section>
 
-        <div id="stage-hint" class="stage-hint">
-          按住左上角准星并拖动到游戏窗口松开以绑定
-        </div>
+        <section class="panel-card chat-panel">
+          <div class="panel-header">
+            <span class="panel-title">聊天频道 · 最新 5 条</span>
+            <label class="sound-toggle" title="聊天区新增一条消息时播放 2 秒“叮咚”提示音">
+              <input id="chat-sound-toggle" type="checkbox" />
+              <span>提示音 2s</span>
+            </label>
+          </div>
+          <div id="chat-list" class="chat-list">
+            <div class="chat-empty">暂无聊天消息</div>
+          </div>
+        </section>
       </main>
 
       <footer class="params-footer">
@@ -113,10 +137,6 @@
         </div>
         <div class="footer-actions">
           <button id="stop-alarm-btn" type="button" class="stop-alarm-btn hidden">停止响铃</button>
-          <label class="sound-toggle" title="检测到新喇叭后连续“嘀嘀嘀”提示 20 秒">
-            <input id="sound-toggle" type="checkbox" />
-            <span>提示音</span>
-          </label>
           <button id="debug-toggle-btn" type="button" class="chip-btn">调试</button>
         </div>
       </footer>
@@ -124,31 +144,35 @@
       <section id="debug-drawer" class="debug-drawer hidden">
         <div class="debug-controls-row">
           <label class="mode-label">
-            采集方式
+            采集
             <select id="capture-mode-select" class="mode-select">
-              <option value="auto">自动 (优先 WGC)</option>
-              <option value="print_window">兼容 (PrintWindow)</option>
+              <option value="auto">自动 (WGC)</option>
+              <option value="print_window">PrintWindow</option>
             </select>
           </label>
-          <button id="roi-reset-btn" type="button" class="mini-link">重置区域</button>
+          <div class="seg-group" role="group" aria-label="调试目标区域">
+            <button id="target-megaphone-btn" type="button" class="seg-btn active">喇叭区</button>
+            <button id="target-chat-btn" type="button" class="seg-btn">聊天区</button>
+          </div>
+          <button id="roi-reset-btn" type="button" class="mini-link">重置</button>
         </div>
 
         <div class="roi-grid">
           <label class="roi-field">
             <span>X <strong id="roi-x-val">14%</strong></span>
-            <input id="roi-x" type="range" min="0" max="60" step="1" value="14" />
+            <input id="roi-x" type="range" min="0" max="85" step="1" value="14" />
           </label>
           <label class="roi-field">
             <span>Y <strong id="roi-y-val">18%</strong></span>
-            <input id="roi-y" type="range" min="0" max="60" step="1" value="18" />
+            <input id="roi-y" type="range" min="0" max="90" step="1" value="18" />
           </label>
           <label class="roi-field">
             <span>W <strong id="roi-w-val">72%</strong></span>
-            <input id="roi-w" type="range" min="20" max="100" step="1" value="72" />
+            <input id="roi-w" type="range" min="10" max="100" step="1" value="72" />
           </label>
           <label class="roi-field">
             <span>H <strong id="roi-h-val">22%</strong></span>
-            <input id="roi-h" type="range" min="8" max="60" step="1" value="22" />
+            <input id="roi-h" type="range" min="5" max="60" step="1" value="22" />
           </label>
         </div>
 

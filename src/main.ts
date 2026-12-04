@@ -6,6 +6,7 @@ import type {
   CaptureModePreference,
   MonitorState,
   PickerHoverInfo,
+  PreviewTarget,
   RoiConfig,
   WindowInfo,
 } from "./types";
@@ -15,6 +16,13 @@ const DEFAULT_ROI: RoiConfig = {
   yRatio: 0.18,
   wRatio: 0.72,
   hRatio: 0.22,
+};
+
+const DEFAULT_CHAT_ROI: RoiConfig = {
+  xRatio: 0.0,
+  yRatio: 0.775,
+  wRatio: 0.43,
+  hRatio: 0.13,
 };
 
 const pickerBtn = document.getElementById("picker-btn") as HTMLButtonElement;
@@ -33,6 +41,7 @@ const megaphoneSender = document.getElementById("megaphone-sender") as HTMLSpanE
 const megaphoneContent = document.getElementById("megaphone-content") as HTMLDivElement;
 const copyBtn = document.getElementById("copy-btn") as HTMLButtonElement;
 const stageHint = document.getElementById("stage-hint") as HTMLDivElement;
+const chatListEl = document.getElementById("chat-list") as HTMLDivElement;
 
 const paramWindow = document.getElementById("param-window") as HTMLSpanElement;
 const paramRes = document.getElementById("param-res") as HTMLSpanElement;
@@ -40,9 +49,12 @@ const paramCapture = document.getElementById("param-capture") as HTMLSpanElement
 
 const debugToggleBtn = document.getElementById("debug-toggle-btn") as HTMLButtonElement;
 const soundToggle = document.getElementById("sound-toggle") as HTMLInputElement;
+const chatSoundToggle = document.getElementById("chat-sound-toggle") as HTMLInputElement;
 const stopAlarmBtn = document.getElementById("stop-alarm-btn") as HTMLButtonElement;
 const debugDrawer = document.getElementById("debug-drawer") as HTMLElement;
 const captureModeSelect = document.getElementById("capture-mode-select") as HTMLSelectElement;
+const targetMegaphoneBtn = document.getElementById("target-megaphone-btn") as HTMLButtonElement;
+const targetChatBtn = document.getElementById("target-chat-btn") as HTMLButtonElement;
 const roiResetBtn = document.getElementById("roi-reset-btn") as HTMLButtonElement;
 
 const roiXInput = document.getElementById("roi-x") as HTMLInputElement;
@@ -62,6 +74,8 @@ let isPinned = false;
 let debugExpanded = false;
 let currentState: MonitorState | null = null;
 let roiPushTimer: number | null = null;
+let lastSeenChatId = 0;
+let lastRenderedChatKey = "";
 
 function setPickingUi(active: boolean, text?: string): void {
   isPicking = active;
@@ -192,11 +206,55 @@ function syncRoiControls(roi: RoiConfig): void {
   roiHVal.textContent = `${h}%`;
 }
 
+function renderChat(state: MonitorState): void {
+  const msgs = state.chatMessages ?? [];
+  const key = msgs.map((m) => `${m.id}:${m.text}`).join("\n");
+  if (key === lastRenderedChatKey) {
+    return;
+  }
+  lastRenderedChatKey = key;
+
+  chatListEl.innerHTML = "";
+  if (msgs.length === 0) {
+    lastSeenChatId = 0;
+    const empty = document.createElement("div");
+    empty.className = "chat-empty";
+    empty.textContent = state.window ? "等待聊天消息识别…" : "绑定窗口后显示最新 5 条聊天记录";
+    chatListEl.appendChild(empty);
+    return;
+  }
+
+  let maxId = lastSeenChatId;
+  for (const msg of msgs) {
+    const row = document.createElement("div");
+    row.className = "chat-row";
+    if (lastSeenChatId > 0 && msg.id > lastSeenChatId) {
+      row.classList.add("fresh");
+    }
+    row.textContent = msg.text;
+    row.title = "点击复制该条消息";
+    row.addEventListener("click", () => {
+      navigator.clipboard.writeText(msg.text).catch(console.error);
+    });
+    chatListEl.appendChild(row);
+    if (msg.id > maxId) {
+      maxId = msg.id;
+    }
+  }
+  lastSeenChatId = maxId;
+  chatListEl.scrollTop = chatListEl.scrollHeight;
+}
+
 function renderDebug(state: MonitorState): void {
   if (document.activeElement !== captureModeSelect) {
     captureModeSelect.value = state.captureMode;
   }
-  syncRoiControls(state.roi);
+  const target: PreviewTarget = state.previewTarget ?? "megaphone";
+  targetMegaphoneBtn.classList.toggle("active", target === "megaphone");
+  targetChatBtn.classList.toggle("active", target === "chat");
+
+  const activeRoi = target === "chat" ? state.chatRoi : state.roi;
+  syncRoiControls(activeRoi);
 
   if (debugExpanded && state.previewJpegBase64) {
     roiPreviewImg.src = `data:image/jpeg;base64,${state.previewJpegBase64}`;
@@ -212,8 +270,11 @@ function applyState(state: MonitorState): void {
   currentState = state;
   renderStatusPill(state);
   renderStage(state);
+  renderChat(state);
   renderParams(state);
   soundToggle.checked = state.soundEnabled;
+  chatSoundToggle.checked = state.chatSoundEnabled;
+  stopAlarmBtn.textContent = state.alarmKind === "chat" ? "停止叮咚" : "停止响铃";
   stopAlarmBtn.classList.toggle("hidden", !state.alarmRinging);
   renderDebug(state);
 }
@@ -267,8 +328,9 @@ function scheduleRoiPush(): void {
   if (roiPushTimer !== null) {
     window.clearTimeout(roiPushTimer);
   }
+  const cmd = currentState?.previewTarget === "chat" ? "set_chat_roi" : "set_roi";
   roiPushTimer = window.setTimeout(() => {
-    invoke("set_roi", { roi }).catch(console.error);
+    invoke(cmd, { roi }).catch(console.error);
   }, 60);
 }
 
@@ -350,7 +412,7 @@ debugToggleBtn.addEventListener("click", async () => {
     const factor = await win.scaleFactor();
     const phys = await win.innerSize();
     const logicalW = Math.max(380, Math.round(phys.width / factor));
-    const targetH = debugExpanded ? 520 : 320;
+    const targetH = debugExpanded ? 660 : 460;
     await win.setSize(new LogicalSize(logicalW, targetH));
   } catch {
     // Ignore resize failure outside Tauri runtime
@@ -359,6 +421,10 @@ debugToggleBtn.addEventListener("click", async () => {
 
 soundToggle.addEventListener("change", () => {
   invoke("set_sound_enabled", { enabled: soundToggle.checked }).catch(console.error);
+});
+
+chatSoundToggle.addEventListener("change", () => {
+  invoke("set_chat_sound_enabled", { enabled: chatSoundToggle.checked }).catch(console.error);
 });
 
 stopAlarmBtn.addEventListener("click", () => {
@@ -370,9 +436,20 @@ captureModeSelect.addEventListener("change", () => {
   invoke("set_capture_mode", { mode }).catch(console.error);
 });
 
+targetMegaphoneBtn.addEventListener("click", () => {
+  invoke("set_preview_target", { target: "megaphone" }).catch(console.error);
+});
+
+targetChatBtn.addEventListener("click", () => {
+  invoke("set_preview_target", { target: "chat" }).catch(console.error);
+});
+
 roiResetBtn.addEventListener("click", () => {
-  syncRoiControls(DEFAULT_ROI);
-  invoke("set_roi", { roi: DEFAULT_ROI }).catch(console.error);
+  const isChat = currentState?.previewTarget === "chat";
+  const roi = isChat ? DEFAULT_CHAT_ROI : DEFAULT_ROI;
+  const cmd = isChat ? "set_chat_roi" : "set_roi";
+  syncRoiControls(roi);
+  invoke(cmd, { roi }).catch(console.error);
 });
 
 for (const input of [roiXInput, roiYInput, roiWInput, roiHInput]) {

@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
 
-use crate::models::MegaphoneMessage;
+use crate::models::{ChatMessage, MegaphoneMessage};
 
 const ANCHOR_MARKER: &str = "玩家的消息";
 const MIN_BLOCK_SCORE: f32 = 0.45;
 const MAX_CONTINUATION_LINES: usize = 2;
+const MAX_CHAT_HISTORY: usize = 5;
+const MAX_CHAT_VISIBLE_LINES: usize = 8;
 
 /// Bounding-box text element produced by OCR, independent of the OCR backend.
 #[derive(Debug, Clone, PartialEq)]
@@ -337,6 +339,217 @@ impl MegaphoneTracker {
     }
 }
 
+/// Extracts ordered chat lines from the bottom-left chat box OCR blocks.
+pub fn parse_chat_lines(blocks: &[DetectedBlock]) -> Vec<String> {
+    let mut lines: Vec<String> = group_into_lines(blocks)
+        .into_iter()
+        .map(|l| l.text.trim().to_string())
+        .filter(|t| t.chars().filter(|c| !c.is_whitespace()).count() >= 2)
+        .collect();
+
+    if lines.len() > MAX_CHAT_VISIBLE_LINES {
+        let excess = lines.len() - MAX_CHAT_VISIBLE_LINES;
+        lines.drain(..excess);
+    }
+    lines
+}
+
+fn normalize_chat_chars(s: &str) -> Vec<char> {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '：' => ':',
+            '，' => ',',
+            '。' => '.',
+            '！' => '!',
+            '？' => '?',
+            '（' => '(',
+            '）' => ')',
+            _ => c,
+        })
+        .collect()
+}
+
+fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn lines_similar(a: &str, b: &str) -> bool {
+    let va = normalize_chat_chars(a);
+    let vb = normalize_chat_chars(b);
+    if va.is_empty() || vb.is_empty() {
+        return false;
+    }
+    if va == vb {
+        return true;
+    }
+    let max_len = va.len().max(vb.len());
+    // Short lines (e.g. "玩家A: 1" vs "玩家A: 2") must match exactly so single-digit answers are distinct.
+    if max_len < 12 {
+        return false;
+    }
+    let dist = levenshtein_chars(&va, &vb);
+    let max_allowed = (max_len / 5).clamp(1, 3);
+    dist <= max_allowed
+}
+
+fn snapshots_similar(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| lines_similar(x, y))
+}
+
+fn extract_appended_lines<'a>(baseline: &[String], curr: &'a [String]) -> &'a [String] {
+    if baseline.is_empty() {
+        return curr;
+    }
+
+    let max_k = baseline.len().min(curr.len());
+    let min_k = if baseline.len() == 1 || curr.len() == 1 {
+        1
+    } else {
+        2
+    };
+
+    for k in (min_k..=max_k).rev() {
+        let base_suffix = &baseline[baseline.len() - k..];
+        let curr_prefix = &curr[..k];
+        if base_suffix
+            .iter()
+            .zip(curr_prefix.iter())
+            .all(|(b, c)| lines_similar(b, c))
+        {
+            return &curr[k..];
+        }
+    }
+
+    // Fallback when middle lines were transiently corrupted by background silhouettes:
+    // anchor on the last 2 baseline lines anywhere in `curr`.
+    if let Some(last_base) = baseline.last() {
+        for j in (0..curr.len()).rev() {
+            if lines_similar(last_base, &curr[j]) {
+                let prev_matches = baseline.len() < 2
+                    || (j > 0 && lines_similar(&baseline[baseline.len() - 2], &curr[j - 1]));
+                if prev_matches {
+                    return &curr[j + 1..];
+                }
+            }
+        }
+    }
+
+    if max_k >= 1 && lines_similar(&baseline[baseline.len() - 1], &curr[0]) {
+        return &curr[1..];
+    }
+
+    curr
+}
+
+/// Result emitted by [`ChatTracker::update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatUpdate {
+    pub messages: Vec<ChatMessage>,
+    pub new_count: usize,
+}
+
+/// Sequence-aligned incremental tracker for the bottom-left chat box (retains latest 5 lines).
+#[derive(Debug, Clone, Default)]
+pub struct ChatTracker {
+    initialized: bool,
+    baseline_lines: Vec<String>,
+    pending_snapshot: Option<Vec<String>>,
+    history: VecDeque<ChatMessage>,
+    next_id: u64,
+}
+
+impl ChatTracker {
+    pub fn update(&mut self, detected_lines: Vec<String>) -> ChatUpdate {
+        if detected_lines.is_empty() {
+            self.pending_snapshot = None;
+            return ChatUpdate {
+                messages: self.history.iter().cloned().collect(),
+                new_count: 0,
+            };
+        }
+
+        let is_stable = self
+            .pending_snapshot
+            .as_ref()
+            .is_some_and(|prev| snapshots_similar(prev, &detected_lines));
+
+        if !is_stable {
+            self.pending_snapshot = Some(detected_lines);
+            return ChatUpdate {
+                messages: self.history.iter().cloned().collect(),
+                new_count: 0,
+            };
+        }
+
+        // Confirmed stable across 2 consecutive frames
+        self.pending_snapshot = Some(detected_lines.clone());
+
+        if !self.initialized {
+            self.initialized = true;
+            self.baseline_lines = detected_lines.clone();
+            let start = detected_lines.len().saturating_sub(MAX_CHAT_HISTORY);
+            for line in &detected_lines[start..] {
+                self.push_history(line.clone());
+            }
+            return ChatUpdate {
+                messages: self.history.iter().cloned().collect(),
+                new_count: 0,
+            };
+        }
+
+        let appended = extract_appended_lines(&self.baseline_lines, &detected_lines);
+        let new_count = appended.len();
+        for line in appended {
+            self.push_history(line.clone());
+        }
+        self.baseline_lines = detected_lines;
+
+        ChatUpdate {
+            messages: self.history.iter().cloned().collect(),
+            new_count,
+        }
+    }
+
+    fn push_history(&mut self, text: String) {
+        self.next_id += 1;
+        self.history.push_back(ChatMessage {
+            id: self.next_id,
+            text,
+        });
+        while self.history.len() > MAX_CHAT_HISTORY {
+            self.history.pop_front();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.initialized = false;
+        self.baseline_lines.clear();
+        self.pending_snapshot = None;
+        self.history.clear();
+    }
+
+    pub fn messages(&self) -> Vec<ChatMessage> {
+        self.history.iter().cloned().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +667,114 @@ mod tests {
 
         assert!(!tracker.update(Some(msg.clone())).is_new_alert);
         assert!(tracker.update(Some(msg)).is_new_alert);
+    }
+
+    #[test]
+    fn chat_tracker_sets_baseline_without_alert_and_keeps_latest_five() {
+        let mut chat = ChatTracker::default();
+        let initial = vec![
+            "玩家A: 1".to_string(),
+            "玩家B: 2".to_string(),
+            "玩家C: 3".to_string(),
+            "玩家D: 4".to_string(),
+            "玩家E: 5".to_string(),
+            "玩家F: 6".to_string(),
+        ];
+
+        // 1st frame only pends stability
+        let u1 = chat.update(initial.clone());
+        assert_eq!(u1.new_count, 0);
+        assert!(u1.messages.is_empty());
+
+        // 2nd frame confirms initial baseline without alerting
+        let u2 = chat.update(initial);
+        assert_eq!(u2.new_count, 0);
+        assert_eq!(u2.messages.len(), 5);
+        assert_eq!(u2.messages[0].text, "玩家B: 2");
+        assert_eq!(u2.messages[4].text, "玩家F: 6");
+
+        // Scroll in 1 new message (requires 2 stable frames)
+        let scrolled = vec![
+            "玩家B: 2".to_string(),
+            "玩家C: 3".to_string(),
+            "玩家D: 4".to_string(),
+            "玩家E: 5".to_string(),
+            "玩家F: 6".to_string(),
+            "玩家G: 求组".to_string(),
+        ];
+        assert_eq!(chat.update(scrolled.clone()).new_count, 0);
+        let u4 = chat.update(scrolled);
+        assert_eq!(u4.new_count, 1);
+        assert_eq!(u4.messages.len(), 5);
+        assert_eq!(u4.messages[0].text, "玩家C: 3");
+        assert_eq!(u4.messages[4].text, "玩家G: 求组");
+    }
+
+    #[test]
+    fn chat_tracker_detects_repeated_line_and_ignores_single_frame_jitter() {
+        let mut chat = ChatTracker::default();
+        let base = vec![
+            "玩家A: 求组".to_string(),
+            "玩家B: 来了".to_string(),
+            "玩家C: 145眼求组".to_string(),
+            "玩家D: 收鱼卡".to_string(),
+        ];
+        chat.update(base.clone());
+        chat.update(base);
+
+        // Single-frame jitter from background silhouette -> ignored
+        let glitch = vec![
+            "玩家A: 求组".to_string(),
+            "玩家B: 来了".to_string(),
+            "玩家C: 145眼求组".to_string(),
+            "误识别噪声".to_string(),
+        ];
+        assert_eq!(chat.update(glitch).new_count, 0);
+
+        // Next frame returns to baseline -> still 0 new
+        let stable_same = vec![
+            "玩家A: 求组".to_string(),
+            "玩家B: 来了".to_string(),
+            "玩家C: 145眼求组".to_string(),
+            "玩家D: 收鱼卡".to_string(),
+        ];
+        assert_eq!(chat.update(stable_same.clone()).new_count, 0);
+        assert_eq!(chat.update(stable_same).new_count, 0);
+
+        // Exact same text repeated as a brand-new message at bottom -> detected!
+        let repeated = vec![
+            "玩家B: 来了".to_string(),
+            "玩家C: 145眼求组".to_string(),
+            "玩家D: 收鱼卡".to_string(),
+            "玩家D: 收鱼卡".to_string(),
+        ];
+        assert_eq!(chat.update(repeated.clone()).new_count, 0);
+        let u = chat.update(repeated);
+        assert_eq!(u.new_count, 1);
+        assert_eq!(u.messages.last().unwrap().text, "玩家D: 收鱼卡");
+    }
+
+    #[test]
+    fn chat_tracker_handles_middle_corruption_without_false_alarm() {
+        let mut chat = ChatTracker::default();
+        let base = vec![
+            "玩家A: 今天人好多啊".to_string(),
+            "玩家B: 是啊都在挂机吗".to_string(),
+            "玩家C: 145眼求组转点".to_string(),
+            "玩家D: 170+火奶求组".to_string(),
+        ];
+        chat.update(base.clone());
+        chat.update(base);
+
+        // Middle line corrupted while last 2 lines remain identical -> 0 new messages
+        let occluded = vec![
+            "玩家A: 今天人好多啊".to_string(),
+            "玩家B: ???".to_string(),
+            "玩家C: 145眼求组转点".to_string(),
+            "玩家D: 170+火奶求组".to_string(),
+        ];
+        chat.update(occluded.clone());
+        let u = chat.update(occluded);
+        assert_eq!(u.new_count, 0);
     }
 }

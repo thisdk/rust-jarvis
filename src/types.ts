@@ -36,6 +36,13 @@ export interface RoiConfig {
   hRatio: number;
 }
 
+export type PreviewTarget = "megaphone" | "chat";
+
+export interface ChatMessage {
+  id: number;
+  text: string;
+}
+
 export interface MonitorState {
   status: MonitorStatus;
   engineReady: boolean;
@@ -49,8 +56,13 @@ export interface MonitorState {
   roi: RoiConfig;
   previewEnabled: boolean;
   previewJpegBase64: string | null;
+  previewTarget: PreviewTarget;
   soundEnabled: boolean;
+  chatSoundEnabled: boolean;
   alarmRinging: boolean;
+  alarmKind: PreviewTarget | null;
+  chatMessages: ChatMessage[];
+  chatRoi: RoiConfig;
   lastError: string | null;
 }
 

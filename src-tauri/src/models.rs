@@ -49,6 +49,16 @@ impl Default for RoiConfig {
 }
 
 impl RoiConfig {
+    /// Default ROI targeting the bottom-left game chat channel box (excluding scrollbar and input bar).
+    pub fn default_chat() -> Self {
+        Self {
+            x_ratio: 0.0,
+            y_ratio: 0.775,
+            w_ratio: 0.43,
+            h_ratio: 0.130,
+        }
+    }
+
     /// Clamps ROI ratios to safe non-empty ranges inside the client image.
     pub fn clamped(self) -> Self {
         let x = self.x_ratio.clamp(0.0, 0.90);
@@ -62,6 +72,23 @@ impl RoiConfig {
             h_ratio: h,
         }
     }
+}
+
+/// Single chat line recognized from the bottom-left chat box.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: u64,
+    pub text: String,
+}
+
+/// Which ROI region is currently selected in the debug preview/slider controls.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewTarget {
+    #[default]
+    Megaphone,
+    Chat,
 }
 
 /// User preference for Windows screen capture backend.
@@ -102,8 +129,13 @@ pub struct MonitorState {
     pub roi: RoiConfig,
     pub preview_enabled: bool,
     pub preview_jpeg_base64: Option<String>,
+    pub preview_target: PreviewTarget,
     pub sound_enabled: bool,
+    pub chat_sound_enabled: bool,
     pub alarm_ringing: bool,
+    pub alarm_kind: Option<String>,
+    pub chat_messages: Vec<ChatMessage>,
+    pub chat_roi: RoiConfig,
     pub last_error: Option<String>,
 }
 
@@ -122,8 +154,13 @@ impl Default for MonitorState {
             roi: RoiConfig::default(),
             preview_enabled: false,
             preview_jpeg_base64: None,
+            preview_target: PreviewTarget::Megaphone,
             sound_enabled: false,
+            chat_sound_enabled: false,
             alarm_ringing: false,
+            alarm_kind: None,
+            chat_messages: Vec::new(),
+            chat_roi: RoiConfig::default_chat(),
             last_error: None,
         }
     }

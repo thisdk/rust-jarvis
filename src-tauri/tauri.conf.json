@@ -14,10 +14,10 @@
       {
         "label": "main",
         "title": "洛洛音乐",
-        "width": 440,
-        "height": 320,
-        "minWidth": 360,
-        "minHeight": 240,
+        "width": 460,
+        "height": 460,
+        "minWidth": 380,
+        "minHeight": 340,
         "resizable": true
       }
     ],
