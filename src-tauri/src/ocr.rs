@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
 use image::RgbImage;
+use ort::session::builder::GraphOptimizationLevel;
 use paddle_ocr_rs::ocr_lite::OcrLite;
 
 use crate::models::{MegaphoneMessage, RoiConfig};
@@ -125,11 +126,19 @@ impl OcrEngine {
         let rec_path = dir.join(REC_MODEL_FILE);
 
         let mut lite = OcrLite::new();
-        lite.init_models(
+        lite.init_models_custom(
             &det_path.to_string_lossy(),
             &cls_path.to_string_lossy(),
             &rec_path.to_string_lossy(),
-            2,
+            |builder| {
+                builder
+                    .with_optimization_level(GraphOptimizationLevel::Level3)?
+                    .with_intra_threads(1)?
+                    .with_inter_threads(1)?
+                    .with_parallel_execution(false)?
+                    .with_intra_op_spinning(false)?
+                    .with_inter_op_spinning(false)
+            },
         )
         .map_err(|e| format!("加载 OCR 模型失败: {e}"))?;
 
@@ -153,18 +162,15 @@ impl OcrEngine {
             return Ok(Vec::new());
         }
 
-        // Upscale 2x so 13px MapleStory game font becomes ~26px for reliable Chinese OCR.
-        // Pass max_side_len = 0 so paddle-ocr-rs does not downscale the upscaled crop.
-        let upscaled = image::imageops::resize(
-            roi_img,
-            roi_img.width().saturating_mul(2),
-            roi_img.height().saturating_mul(2),
-            FilterType::CatmullRom,
-        );
+        // Upscale 1.5x with bilinear filtering so 13px bitmap font reaches ~20px while
+        // keeping DBNet pixel count compact. Pass max_side_len = 0 to prevent downscaling.
+        let up_w = ((roi_img.width() as u64 * 3) / 2).max(1) as u32;
+        let up_h = ((roi_img.height() as u64 * 3) / 2).max(1) as u32;
+        let upscaled = image::imageops::resize(roi_img, up_w, up_h, FilterType::Triangle);
 
         let result = self
             .lite
-            .detect(&upscaled, 32, 0, 0.45, 0.30, 1.6, false, false)
+            .detect(&upscaled, 16, 0, 0.45, 0.30, 1.6, false, false)
             .map_err(|e| format!("OCR 推理失败: {e}"))?;
 
         let blocks = result
@@ -193,9 +199,61 @@ impl OcrEngine {
     }
 }
 
+/// Fast subsampled pixel-difference check used to skip OCR when an ROI is visually unchanged.
+pub fn roi_has_meaningful_change(prev: &RgbImage, curr: &RgbImage) -> bool {
+    let w = curr.width() as usize;
+    let h = curr.height() as usize;
+    if prev.width() as usize != w || prev.height() as usize != h {
+        return true;
+    }
+
+    let prev_raw = prev.as_raw();
+    let curr_raw = curr.as_raw();
+    let stride = w * 3;
+    let mut changed_samples = 0usize;
+
+    for y in (0..h).step_by(2) {
+        let row_offset = y * stride;
+        for x in (0..w).step_by(3) {
+            let idx = row_offset + x * 3;
+            let diff = prev_raw[idx].abs_diff(curr_raw[idx]) as u16
+                + prev_raw[idx + 1].abs_diff(curr_raw[idx + 1]) as u16
+                + prev_raw[idx + 2].abs_diff(curr_raw[idx + 2]) as u16;
+            if diff >= 45 {
+                changed_samples += 1;
+                if changed_samples >= 20 {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roi_diff_ignores_static_or_tiny_noise_and_catches_text_change() {
+        let img1 = RgbImage::from_pixel(300, 100, image::Rgb([30, 30, 30]));
+        let mut img_noise = img1.clone();
+        // Tiny sub-threshold noise across the ROI should not trigger OCR
+        for p in img_noise.pixels_mut() {
+            p.0 = [35, 35, 35];
+        }
+        assert!(!roi_has_meaningful_change(&img1, &img_noise));
+
+        // Simulate a small bright text line (~30x14px) appearing
+        let mut img_text = img1.clone();
+        for y in 20..34 {
+            for x in 10..46 {
+                img_text.put_pixel(x, y, image::Rgb([230, 230, 230]));
+            }
+        }
+        assert!(roi_has_meaningful_change(&img1, &img_text));
+    }
 
     #[test]
     fn ocr_engine_loads_models_and_runs_smoke_test() {

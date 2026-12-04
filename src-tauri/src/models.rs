@@ -79,6 +79,8 @@ impl RoiConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub id: u64,
+    pub sender: Option<String>,
+    pub content: String,
     pub text: String,
 }
 

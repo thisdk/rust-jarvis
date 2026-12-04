@@ -40,6 +40,8 @@ export type PreviewTarget = "megaphone" | "chat";
 
 export interface ChatMessage {
   id: number;
+  sender: string | null;
+  content: string;
   text: string;
 }
 

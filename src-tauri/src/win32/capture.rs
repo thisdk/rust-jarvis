@@ -150,15 +150,16 @@ pub fn capture_client_print_window(hwnd_raw: isize) -> Result<RgbImage, String> 
 
 struct WgcFlags {
     hwnd: isize,
-    latest: Arc<Mutex<Option<RgbImage>>>,
+    latest: Arc<Mutex<Option<(u64, Arc<RgbImage>)>>>,
     stop_flag: Arc<AtomicBool>,
 }
 
 struct WgcHandler {
     hwnd: isize,
-    latest: Arc<Mutex<Option<RgbImage>>>,
+    latest: Arc<Mutex<Option<(u64, Arc<RgbImage>)>>>,
     stop_flag: Arc<AtomicBool>,
     last_grab: Option<Instant>,
+    frame_seq: u64,
     scratch: Vec<u8>,
 }
 
@@ -172,6 +173,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             latest: ctx.flags.latest,
             stop_flag: ctx.flags.stop_flag,
             last_grab: None,
+            frame_seq: 0,
             scratch: Vec::new(),
         })
     }
@@ -187,7 +189,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         }
 
         if let Some(prev) = self.last_grab {
-            if prev.elapsed() < Duration::from_millis(180) {
+            if prev.elapsed() < Duration::from_millis(450) {
                 return Ok(());
             }
         }
@@ -222,8 +224,10 @@ impl GraphicsCaptureApiHandler for WgcHandler {
 
         if rgb.len() == (cw as usize) * (ch as usize) * 3 {
             if let Some(img) = RgbImage::from_raw(cw, ch, rgb) {
+                self.frame_seq = self.frame_seq.wrapping_add(1);
+                let shared = Arc::new(img);
                 if let Ok(mut guard) = self.latest.lock() {
-                    *guard = Some(img);
+                    *guard = Some((self.frame_seq, shared));
                 }
                 self.last_grab = Some(Instant::now());
             }
@@ -235,7 +239,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
 
 /// Manages a background Windows Graphics Capture session for a single HWND.
 pub struct WgcSession {
-    latest: Arc<Mutex<Option<RgbImage>>>,
+    latest: Arc<Mutex<Option<(u64, Arc<RgbImage>)>>>,
     stop_flag: Arc<AtomicBool>,
     control: Option<CaptureControl<WgcHandler, Box<dyn std::error::Error + Send + Sync>>>,
     started_at: Instant,
@@ -261,7 +265,7 @@ impl WgcSession {
 
         let interval_settings =
             if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-                MinimumUpdateIntervalSettings::Custom(Duration::from_millis(200))
+                MinimumUpdateIntervalSettings::Custom(Duration::from_millis(450))
             } else {
                 MinimumUpdateIntervalSettings::Default
             };
@@ -297,8 +301,11 @@ impl WgcSession {
         })
     }
 
-    pub fn latest_image(&self) -> Option<RgbImage> {
-        self.latest.lock().ok().and_then(|guard| guard.clone())
+    pub fn latest_frame(&self) -> Option<(u64, Arc<RgbImage>)> {
+        self.latest
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(seq, img)| (*seq, Arc::clone(img))))
     }
 
     pub fn has_received_frame(&self) -> bool {

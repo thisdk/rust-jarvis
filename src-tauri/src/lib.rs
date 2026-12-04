@@ -20,7 +20,7 @@ use crate::alarm::{AlarmController, AlarmKind};
 use crate::models::{
     CaptureModePreference, MonitorState, MonitorStatus, PreviewTarget, RoiConfig, WindowInfo,
 };
-use crate::ocr::{crop_roi, OcrEngine};
+use crate::ocr::{crop_roi, roi_has_meaningful_change, OcrEngine};
 use crate::parser::{ChatTracker, MegaphoneTracker};
 use crate::win32::capture::{capture_client_print_window, WgcSession};
 use crate::win32::window::{enumerate_visible_windows, query_window_info, start_cursor_picker};
@@ -339,6 +339,68 @@ fn start_window_pick(
     Ok(())
 }
 
+struct OcrRegionCache {
+    prev_roi: Option<RgbImage>,
+    last_cfg: RoiConfig,
+    last_ocr_at: Option<Instant>,
+}
+
+impl OcrRegionCache {
+    fn new(initial_cfg: RoiConfig) -> Self {
+        Self {
+            prev_roi: None,
+            last_cfg: initial_cfg,
+            last_ocr_at: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.prev_roi = None;
+        self.last_ocr_at = None;
+    }
+
+    fn sync_cfg(&mut self, cfg: RoiConfig) {
+        if cfg != self.last_cfg {
+            self.reset();
+            self.last_cfg = cfg;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &self,
+        client_img: &RgbImage,
+        cfg: &RoiConfig,
+        refresh_interval: Duration,
+        is_pending: bool,
+        in_slot: bool,
+        is_same_wgc_frame: bool,
+        need_preview: bool,
+    ) -> (Option<RgbImage>, bool) {
+        let force = self.last_ocr_at.is_none()
+            || is_pending
+            || self.last_ocr_at.is_some_and(|t| t.elapsed() >= refresh_interval);
+        let need_crop = (in_slot && (force || !is_same_wgc_frame)) || need_preview;
+        if !need_crop {
+            return (None, false);
+        }
+        let img = crop_roi(client_img, cfg);
+        let should_run = in_slot
+            && (force
+                || (!is_same_wgc_frame
+                    && self
+                        .prev_roi
+                        .as_ref()
+                        .is_none_or(|prev| roi_has_meaningful_change(prev, &img))));
+        (Some(img), should_run)
+    }
+
+    fn record_ran(&mut self, img: RgbImage) {
+        self.prev_roi = Some(img);
+        self.last_ocr_at = Some(Instant::now());
+    }
+}
+
 fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
     std::thread::spawn(move || {
         let mut init_snap = state.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
@@ -357,7 +419,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
             }
         }
 
-        let mut tracker = MegaphoneTracker::new(2, 3);
+        let mut tracker = MegaphoneTracker::new(2, 2);
         let mut chat_tracker = ChatTracker::default();
         let mut wgc_session: Option<WgcSession> = None;
         let mut wgc_failed_for_gen = false;
@@ -365,6 +427,13 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
         let mut active_hwnd: Option<isize> = None;
         let mut last_tick_at = Instant::now();
         let mut ema_fps = 0.0f32;
+
+        let mut mega_cache = OcrRegionCache::new(RoiConfig::default());
+        let mut chat_cache = OcrRegionCache::new(RoiConfig::default_chat());
+        let mut last_wgc_seq: Option<u64> = None;
+        let mut last_ocr_ms: u64 = 0;
+        let mut chat_tick_counter: u64 = 0;
+        let mut idle_emitted: Option<(bool, bool)> = None;
 
         loop {
             let tick_start = Instant::now();
@@ -405,7 +474,16 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 active_generation = generation;
                 active_hwnd = target_hwnd;
                 ema_fps = 0.0;
+                mega_cache.reset();
+                chat_cache.reset();
+                last_wgc_seq = None;
+                last_ocr_ms = 0;
+                chat_tick_counter = 0;
+                idle_emitted = None;
             }
+
+            mega_cache.sync_cfg(roi);
+            chat_cache.sync_cfg(chat_roi);
 
             let mut snap = MonitorState {
                 engine_ready: engine.is_some(),
@@ -423,6 +501,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
             };
 
             if let Some(err) = &engine_error {
+                idle_emitted = None;
                 snap.status = MonitorStatus::Error;
                 snap.last_error = Some(err.clone());
                 if let Some(hwnd) = target_hwnd {
@@ -434,12 +513,22 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
             }
 
             let Some(hwnd) = target_hwnd else {
+                tracker.clear();
                 chat_tracker.clear();
+                mega_cache.reset();
+                chat_cache.reset();
+                last_wgc_seq = None;
+                last_ocr_ms = 0;
                 snap.status = MonitorStatus::Unbound;
-                emit_snapshot(&app, &state, snap);
-                std::thread::sleep(Duration::from_millis(250));
+                let idle_key = (snap.engine_ready, snap.alarm_ringing);
+                if idle_emitted != Some(idle_key) {
+                    emit_snapshot(&app, &state, snap);
+                    idle_emitted = Some(idle_key);
+                }
+                std::thread::sleep(Duration::from_millis(500));
                 continue;
             };
+            idle_emitted = None;
 
             let Some(win_info) = query_window_info(hwnd) else {
                 if let Some(old) = wgc_session.take() {
@@ -447,20 +536,26 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 }
                 tracker.clear();
                 chat_tracker.clear();
+                mega_cache.reset();
+                chat_cache.reset();
+                last_wgc_seq = None;
                 snap.status = MonitorStatus::WindowClosed;
                 snap.last_error = Some("目标窗口已关闭".to_string());
                 emit_snapshot(&app, &state, snap);
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(Duration::from_millis(500));
                 continue;
             };
 
             if win_info.is_minimized || win_info.client_width == 0 || win_info.client_height == 0 {
                 tracker.clear();
                 chat_tracker.clear();
+                mega_cache.reset();
+                chat_cache.reset();
+                last_wgc_seq = None;
                 snap.status = MonitorStatus::Minimized;
                 snap.window = Some(win_info);
                 emit_snapshot(&app, &state, snap);
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
 
@@ -492,35 +587,118 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 old.stop();
             }
 
-            let captured: Result<(RgbImage, &'static str), String> = match capture_mode {
-                CaptureModePreference::PrintWindow => {
-                    capture_client_print_window(hwnd).map(|img| (img, "PrintWindow"))
-                }
-                CaptureModePreference::Auto => {
-                    if let Some(session) = &wgc_session {
-                        if let Some(img) = session.latest_image() {
-                            Ok((img, "WGC"))
-                        } else if session.elapsed_since_start() < Duration::from_millis(1200) {
-                            // Briefly fall back to PrintWindow while waiting for first WGC frame
-                            capture_client_print_window(hwnd).map(|img| (img, "PrintWindow"))
-                        } else {
-                            capture_client_print_window(hwnd).map(|img| (img, "PrintWindow (回退)"))
-                        }
-                    } else {
-                        capture_client_print_window(hwnd).map(|img| (img, "PrintWindow (回退)"))
+            let captured: Result<(Arc<RgbImage>, &'static str, Option<u64>), String> =
+                match capture_mode {
+                    CaptureModePreference::PrintWindow => {
+                        capture_client_print_window(hwnd).map(|img| (Arc::new(img), "PrintWindow", None))
                     }
-                }
-            };
+                    CaptureModePreference::Auto => {
+                        if let Some(session) = &wgc_session {
+                            if let Some((seq, img)) = session.latest_frame() {
+                                Ok((img, "WGC", Some(seq)))
+                            } else if session.elapsed_since_start() < Duration::from_millis(1200) {
+                                // Briefly fall back to PrintWindow while waiting for first WGC frame
+                                capture_client_print_window(hwnd)
+                                    .map(|img| (Arc::new(img), "PrintWindow", None))
+                            } else {
+                                capture_client_print_window(hwnd)
+                                    .map(|img| (Arc::new(img), "PrintWindow (回退)", None))
+                            }
+                        } else {
+                            capture_client_print_window(hwnd)
+                                .map(|img| (Arc::new(img), "PrintWindow (回退)", None))
+                        }
+                    }
+                };
 
             match captured {
-                Ok((client_img, backend_name)) => {
-                    let mega_roi_img = crop_roi(&client_img, &roi);
-                    let chat_roi_img = crop_roi(&client_img, &chat_roi);
+                Ok((client_img, backend_name, frame_seq)) => {
+                    let is_same_wgc_frame = frame_seq.is_some() && frame_seq == last_wgc_seq;
+                    chat_tick_counter = chat_tick_counter.wrapping_add(1);
+
+                    let (mega_roi_img, run_mega) = mega_cache.prepare(
+                        client_img.as_ref(),
+                        &roi,
+                        Duration::from_secs(3),
+                        tracker.is_pending(),
+                        true,
+                        is_same_wgc_frame,
+                        preview_enabled && preview_target == PreviewTarget::Megaphone,
+                    );
+
+                    let chat_slot = chat_tick_counter % 2 == 1
+                        || chat_tracker.is_pending()
+                        || chat_cache.last_ocr_at.is_none();
+                    let (chat_roi_img, run_chat) = chat_cache.prepare(
+                        client_img.as_ref(),
+                        &chat_roi,
+                        Duration::from_secs(4),
+                        chat_tracker.is_pending(),
+                        chat_slot,
+                        is_same_wgc_frame,
+                        preview_enabled && preview_target == PreviewTarget::Chat,
+                    );
+
+                    if preview_enabled {
+                        let preview_img = match preview_target {
+                            PreviewTarget::Megaphone => mega_roi_img.as_ref(),
+                            PreviewTarget::Chat => chat_roi_img.as_ref(),
+                        };
+                        snap.preview_jpeg_base64 =
+                            preview_img.and_then(encode_preview_jpeg_base64);
+                    }
+
                     let ocr_start = Instant::now();
                     let engine_ref = engine.as_mut().expect("engine checked above");
-                    let ocr_res = engine_ref.recognize_megaphone(&mega_roi_img);
-                    let chat_res = engine_ref.recognize_chat_lines(&chat_roi_img);
-                    let ocr_ms = ocr_start.elapsed().as_millis() as u64;
+
+                    if run_mega {
+                        if let Some(mega_img) = mega_roi_img {
+                            match engine_ref.recognize_megaphone(&mega_img) {
+                                Ok(detected) => {
+                                    let update = tracker.update(detected);
+                                    snap.megaphone = update.current;
+                                    if update.is_new_alert && sound_enabled {
+                                        state.alarm.trigger_megaphone_20s();
+                                    }
+                                }
+                                Err(err) => {
+                                    snap.last_error = Some(err);
+                                    snap.megaphone = tracker.current().cloned();
+                                }
+                            }
+                            mega_cache.record_ran(mega_img);
+                        }
+                    } else {
+                        snap.megaphone = tracker.current().cloned();
+                    }
+
+                    if run_chat {
+                        if let Some(chat_img) = chat_roi_img {
+                            match engine_ref.recognize_chat_lines(&chat_img) {
+                                Ok(lines) => {
+                                    let chat_update = chat_tracker.update(lines);
+                                    snap.chat_messages = chat_update.messages;
+                                    if chat_update.new_count > 0 && chat_sound_enabled {
+                                        state.alarm.trigger_chat_2s();
+                                    }
+                                }
+                                Err(err) => {
+                                    if snap.last_error.is_none() {
+                                        snap.last_error = Some(err);
+                                    }
+                                    snap.chat_messages = chat_tracker.messages();
+                                }
+                            }
+                            chat_cache.record_ran(chat_img);
+                        }
+                    } else {
+                        snap.chat_messages = chat_tracker.messages();
+                    }
+
+                    if run_mega || run_chat {
+                        last_ocr_ms = ocr_start.elapsed().as_millis() as u64;
+                    }
+                    last_wgc_seq = frame_seq;
 
                     let dt = last_tick_at.elapsed().as_secs_f32().max(0.05);
                     last_tick_at = Instant::now();
@@ -534,51 +712,16 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     snap.status = MonitorStatus::Monitoring;
                     snap.capture_backend = backend_name.to_string();
                     snap.fps = ema_fps;
-                    snap.ocr_ms = ocr_ms;
-                    if preview_enabled {
-                        let preview_img = match preview_target {
-                            PreviewTarget::Megaphone => &mega_roi_img,
-                            PreviewTarget::Chat => &chat_roi_img,
-                        };
-                        snap.preview_jpeg_base64 = encode_preview_jpeg_base64(preview_img);
-                    }
-
-                    match ocr_res {
-                        Ok(detected) => {
-                            let update = tracker.update(detected);
-                            snap.megaphone = update.current;
-                            if update.is_new_alert && sound_enabled {
-                                state.alarm.trigger_megaphone_20s();
-                            }
-                        }
-                        Err(err) => {
-                            snap.last_error = Some(err);
-                            snap.megaphone = tracker.current().cloned();
-                        }
-                    }
-
-                    match chat_res {
-                        Ok(lines) => {
-                            let chat_update = chat_tracker.update(lines);
-                            snap.chat_messages = chat_update.messages;
-                            if chat_update.new_count > 0 && chat_sound_enabled {
-                                state.alarm.trigger_chat_2s();
-                            }
-                        }
-                        Err(err) => {
-                            if snap.last_error.is_none() {
-                                snap.last_error = Some(err);
-                            }
-                            snap.chat_messages = chat_tracker.messages();
-                        }
-                    }
-
+                    snap.ocr_ms = last_ocr_ms;
                     snap.alarm_ringing = state.alarm.is_ringing();
                     snap.alarm_kind = state.alarm.active_kind().map(|k| k.as_str().to_string());
                 }
                 Err(err) => {
                     tracker.clear();
                     chat_tracker.clear();
+                    mega_cache.reset();
+                    chat_cache.reset();
+                    last_wgc_seq = None;
                     snap.status = MonitorStatus::Error;
                     snap.last_error = Some(err);
                 }
@@ -587,7 +730,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
             emit_snapshot(&app, &state, snap);
 
             let elapsed = tick_start.elapsed();
-            let target_interval = Duration::from_millis(250);
+            let target_interval = Duration::from_millis(500);
             if elapsed < target_interval {
                 std::thread::sleep(target_interval - elapsed);
             }

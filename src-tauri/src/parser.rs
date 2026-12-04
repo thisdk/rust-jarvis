@@ -334,9 +334,94 @@ impl MegaphoneTracker {
         self.miss_count = 0;
     }
 
+    pub fn is_pending(&self) -> bool {
+        if self.confirmed.is_some() && self.miss_count > 0 {
+            return true;
+        }
+        match (self.recent.back(), &self.confirmed) {
+            (Some(last), Some(conf)) => {
+                last.sender != conf.sender || last.content != conf.content
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
     pub fn current(&self) -> Option<&MegaphoneMessage> {
         self.confirmed.as_ref()
     }
+}
+
+fn strip_leading_medal_tag(s: &str) -> &str {
+    if let Some(inner) = s.strip_prefix('<') {
+        if let Some((_, rest)) = inner.split_once('>') {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    } else if let Some(inner) = s.strip_prefix('《') {
+        if let Some((_, rest)) = inner.split_once('》') {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    s
+}
+
+/// Splits a recognized chat line into `(Some(sender), content)` when a speaker prefix is detected,
+/// or `(None, full_line)` for system announcements and continuation lines.
+pub fn split_chat_sender_content(line: &str) -> (Option<String>, String) {
+    let trimmed = line.trim();
+    let Some(sep_idx) = trimmed.find([':', '：']) else {
+        return (None, trimmed.to_string());
+    };
+
+    let sep_len = trimmed[sep_idx..].chars().next().map_or(1, char::len_utf8);
+    let left = trimmed[..sep_idx].trim();
+    let right = trimmed[sep_idx + sep_len..].trim();
+
+    if left.is_empty()
+        || right.is_empty()
+        || left.eq_ignore_ascii_case("http")
+        || left.eq_ignore_ascii_case("https")
+        || left.eq_ignore_ascii_case("ftp")
+    {
+        return (None, trimmed.to_string());
+    }
+
+    let after_medal = strip_leading_medal_tag(left);
+    let candidate = after_medal
+        .trim_end_matches(|c: char| matches!(c, '@' | '©' | '®' | '°' | '•' | '·' | '|' | '｜'))
+        .trim();
+
+    let has_sentence_punct = candidate.chars().any(|c| {
+        matches!(
+            c,
+            '，' | ','
+                | '。'
+                | '！'
+                | '!'
+                | '？'
+                | '?'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '、'
+                | ';'
+                | '；'
+                | '"'
+        )
+    });
+
+    if candidate.is_empty() || candidate.chars().count() > 20 || has_sentence_punct {
+        return (None, trimmed.to_string());
+    }
+
+    (Some(candidate.to_string()), right.to_string())
 }
 
 /// Extracts ordered chat lines from the bottom-left chat box OCR blocks.
@@ -471,6 +556,7 @@ pub struct ChatTracker {
     initialized: bool,
     baseline_lines: Vec<String>,
     pending_snapshot: Option<Vec<String>>,
+    pending_confirm: bool,
     history: VecDeque<ChatMessage>,
     next_id: u64,
 }
@@ -479,6 +565,7 @@ impl ChatTracker {
     pub fn update(&mut self, detected_lines: Vec<String>) -> ChatUpdate {
         if detected_lines.is_empty() {
             self.pending_snapshot = None;
+            self.pending_confirm = false;
             return ChatUpdate {
                 messages: self.history.iter().cloned().collect(),
                 new_count: 0,
@@ -492,6 +579,7 @@ impl ChatTracker {
 
         if !is_stable {
             self.pending_snapshot = Some(detected_lines);
+            self.pending_confirm = true;
             return ChatUpdate {
                 messages: self.history.iter().cloned().collect(),
                 new_count: 0,
@@ -499,6 +587,7 @@ impl ChatTracker {
         }
 
         // Confirmed stable across 2 consecutive frames
+        self.pending_confirm = false;
         self.pending_snapshot = Some(detected_lines.clone());
 
         if !self.initialized {
@@ -529,8 +618,11 @@ impl ChatTracker {
 
     fn push_history(&mut self, text: String) {
         self.next_id += 1;
+        let (sender, content) = split_chat_sender_content(&text);
         self.history.push_back(ChatMessage {
             id: self.next_id,
+            sender,
+            content,
             text,
         });
         while self.history.len() > MAX_CHAT_HISTORY {
@@ -542,7 +634,12 @@ impl ChatTracker {
         self.initialized = false;
         self.baseline_lines.clear();
         self.pending_snapshot = None;
+        self.pending_confirm = false;
         self.history.clear();
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending_confirm
     }
 
     pub fn messages(&self) -> Vec<ChatMessage> {
@@ -776,5 +873,62 @@ mod tests {
         chat.update(occluded.clone());
         let u = chat.update(occluded);
         assert_eq!(u.new_count, 0);
+    }
+
+    #[test]
+    fn splits_chat_sender_and_content_across_formats() {
+        assert_eq!(
+            split_chat_sender_content("玩家Alpha : 145眼求组"),
+            (Some("玩家Alpha".to_string()), "145眼求组".to_string())
+        );
+        assert_eq!(
+            split_chat_sender_content("玩家Beta：转点160左右，缺人"),
+            (Some("玩家Beta".to_string()), "转点160左右，缺人".to_string())
+        );
+        assert_eq!(
+            split_chat_sender_content("<任务狂人勋章> 玩家Gamma CH06 © : 300万收卡，地址: example.com"),
+            (
+                Some("玩家Gamma CH06".to_string()),
+                "300万收卡，地址: example.com".to_string()
+            )
+        );
+        assert_eq!(
+            split_chat_sender_content("远征队攻略完成(1号)，共耗时：36分01秒"),
+            (None, "远征队攻略完成(1号)，共耗时：36分01秒".to_string())
+        );
+        assert_eq!(
+            split_chat_sender_content("系统公告内容没有冒号"),
+            (None, "系统公告内容没有冒号".to_string())
+        );
+        assert_eq!(
+            split_chat_sender_content("https://example.com/room"),
+            (None, "https://example.com/room".to_string())
+        );
+    }
+
+    #[test]
+    fn tracker_pending_flags_track_confirmation_and_misses() {
+        let mut mega = MegaphoneTracker::new(2, 2);
+        let msg = make_msg("测试玩家A", "2");
+        assert!(!mega.is_pending());
+
+        mega.update(Some(msg.clone()));
+        assert!(mega.is_pending());
+
+        mega.update(Some(msg));
+        assert!(!mega.is_pending());
+
+        mega.update(None);
+        assert!(mega.is_pending());
+
+        mega.update(None);
+        assert!(!mega.is_pending());
+
+        let mut chat = ChatTracker::default();
+        assert!(!chat.is_pending());
+        chat.update(vec!["玩家A: hello".to_string()]);
+        assert!(chat.is_pending());
+        chat.update(vec!["玩家A: hello".to_string()]);
+        assert!(!chat.is_pending());
     }
 }

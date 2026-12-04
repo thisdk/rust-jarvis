@@ -208,7 +208,7 @@ function syncRoiControls(roi: RoiConfig): void {
 
 function renderChat(state: MonitorState): void {
   const msgs = state.chatMessages ?? [];
-  const key = msgs.map((m) => `${m.id}:${m.text}`).join("\n");
+  const key = msgs.map((m) => `${m.id}:${m.sender ?? ""}:${m.content}`).join("\n");
   if (key === lastRenderedChatKey) {
     return;
   }
@@ -231,8 +231,25 @@ function renderChat(state: MonitorState): void {
     if (lastSeenChatId > 0 && msg.id > lastSeenChatId) {
       row.classList.add("fresh");
     }
-    row.textContent = msg.text;
-    row.title = "点击复制该条消息";
+
+    if (msg.sender) {
+      const senderEl = document.createElement("span");
+      senderEl.className = "chat-sender";
+      senderEl.textContent = msg.sender;
+
+      const contentEl = document.createElement("span");
+      contentEl.className = "chat-content";
+      contentEl.textContent = msg.content;
+
+      row.append(senderEl, contentEl);
+    } else {
+      const sysEl = document.createElement("span");
+      sysEl.className = "chat-system";
+      sysEl.textContent = msg.content || msg.text;
+      row.appendChild(sysEl);
+    }
+
+    row.title = `${msg.text}（点击复制）`;
     row.addEventListener("click", () => {
       navigator.clipboard.writeText(msg.text).catch(console.error);
     });
@@ -242,7 +259,6 @@ function renderChat(state: MonitorState): void {
     }
   }
   lastSeenChatId = maxId;
-  chatListEl.scrollTop = chatListEl.scrollHeight;
 }
 
 function renderDebug(state: MonitorState): void {

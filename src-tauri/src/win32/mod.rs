@@ -44,7 +44,7 @@ pub mod capture {
             Err("WGC 仅支持 Windows 平台".to_string())
         }
 
-        pub fn latest_image(&self) -> Option<RgbImage> {
+        pub fn latest_frame(&self) -> Option<(u64, std::sync::Arc<RgbImage>)> {
             None
         }
 
