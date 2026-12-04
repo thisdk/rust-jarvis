@@ -518,7 +518,7 @@ pub fn run() {
             let tray_menu = Menu::with_items(app, &[&show_item, &stop_alarm_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-                .tooltip("Jarvis · 冒险岛喇叭监测")
+                .tooltip("洛洛音乐")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
