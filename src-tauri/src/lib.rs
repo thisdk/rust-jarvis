@@ -530,12 +530,12 @@ pub fn run() {
                         }
                     }
                     "stop_alarm" => {
-                        let st = app.state::<Arc<AppState>>();
+                        let st = app.state::<Arc<AppState>>().inner().clone();
                         st.alarm.stop();
                         if let Ok(mut snap) = st.snapshot.lock() {
                             snap.alarm_ringing = false;
                             let _ = app.emit("monitor-state", snap.clone());
-                        }
+                        };
                     }
                     "quit" => {
                         let st = app.state::<Arc<AppState>>();
