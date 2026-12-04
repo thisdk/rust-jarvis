@@ -1,3 +1,4 @@
+pub mod alarm;
 pub mod models;
 pub mod ocr;
 pub mod parser;
@@ -11,8 +12,11 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbImage};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
+use crate::alarm::AlarmController;
 use crate::models::{
     CaptureModePreference, MonitorState, MonitorStatus, RoiConfig, WindowInfo,
 };
@@ -27,6 +31,7 @@ struct MonitorControl {
     roi: RoiConfig,
     preview_enabled: bool,
     capture_mode: CaptureModePreference,
+    sound_enabled: bool,
 }
 
 impl Default for MonitorControl {
@@ -37,6 +42,7 @@ impl Default for MonitorControl {
             roi: RoiConfig::default(),
             preview_enabled: false,
             capture_mode: CaptureModePreference::Auto,
+            sound_enabled: false,
         }
     }
 }
@@ -45,6 +51,7 @@ struct AppState {
     control: Mutex<MonitorControl>,
     snapshot: Mutex<MonitorState>,
     picking: Arc<AtomicBool>,
+    alarm: Arc<AlarmController>,
 }
 
 impl Default for AppState {
@@ -53,6 +60,7 @@ impl Default for AppState {
             control: Mutex::new(MonitorControl::default()),
             snapshot: Mutex::new(MonitorState::default()),
             picking: Arc::new(AtomicBool::new(false)),
+            alarm: Arc::new(AlarmController::new()),
         }
     }
 }
@@ -196,6 +204,30 @@ fn set_capture_mode(
 }
 
 #[tauri::command]
+fn set_sound_enabled(enabled: bool, app: AppHandle, state: State<'_, Arc<AppState>>) {
+    if let Ok(mut ctrl) = state.control.lock() {
+        ctrl.sound_enabled = enabled;
+    }
+    if !enabled {
+        state.alarm.stop();
+    }
+    if let Ok(mut snap) = state.snapshot.lock() {
+        snap.sound_enabled = enabled;
+        snap.alarm_ringing = state.alarm.is_ringing();
+        let _ = app.emit("monitor-state", snap.clone());
+    }
+}
+
+#[tauri::command]
+fn stop_alarm(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    state.alarm.stop();
+    if let Ok(mut snap) = state.snapshot.lock() {
+        snap.alarm_ringing = false;
+        let _ = app.emit("monitor-state", snap.clone());
+    }
+}
+
+#[tauri::command]
 fn start_window_pick(
     app: AppHandle,
     window: WebviewWindow,
@@ -275,7 +307,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
             }
         }
 
-        let mut tracker = MegaphoneTracker::new(3);
+        let mut tracker = MegaphoneTracker::new(2, 3);
         let mut wgc_session: Option<WgcSession> = None;
         let mut wgc_failed_for_gen = false;
         let mut active_generation: u64 = u64::MAX;
@@ -285,7 +317,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
 
         loop {
             let tick_start = Instant::now();
-            let (target_hwnd, generation, roi, preview_enabled, capture_mode) = {
+            let (target_hwnd, generation, roi, preview_enabled, capture_mode, sound_enabled) = {
                 let ctrl = state.control.lock().unwrap();
                 (
                     ctrl.target_hwnd,
@@ -293,6 +325,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     ctrl.roi,
                     ctrl.preview_enabled,
                     ctrl.capture_mode,
+                    ctrl.sound_enabled,
                 )
             };
 
@@ -313,6 +346,8 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 roi,
                 preview_enabled,
                 capture_mode,
+                sound_enabled,
+                alarm_ringing: state.alarm.is_ringing(),
                 ..Default::default()
             };
 
@@ -432,7 +467,12 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
 
                     match ocr_res {
                         Ok(detected) => {
-                            snap.megaphone = tracker.update(detected);
+                            let update = tracker.update(detected);
+                            snap.megaphone = update.current;
+                            if update.is_new_alert && sound_enabled {
+                                state.alarm.trigger_20s();
+                                snap.alarm_ringing = true;
+                            }
                         }
                         Err(err) => {
                             snap.last_error = Some(err);
@@ -464,7 +504,71 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(shared_state.clone())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(move |app| {
+            let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let stop_alarm_item =
+                MenuItem::with_id(app, "stop_alarm", "停止响铃", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &stop_alarm_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip("Jarvis · 冒险岛喇叭监测")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "stop_alarm" => {
+                        let st = app.state::<Arc<AppState>>();
+                        st.alarm.stop();
+                        if let Ok(mut snap) = st.snapshot.lock() {
+                            snap.alarm_ringing = false;
+                            let _ = app.emit("monitor-state", snap.clone());
+                        }
+                    }
+                    "quit" => {
+                        let st = app.state::<Arc<AppState>>();
+                        st.alarm.stop();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                            if window.is_visible().unwrap_or(false) {
+                                let _ = window.hide();
+                            } else {
+                                let _ = window.unminimize();
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+
             let handle = app.handle().clone();
             let worker_state = app.state::<Arc<AppState>>().inner().clone();
             spawn_monitor_worker(handle, worker_state);
@@ -478,6 +582,8 @@ pub fn run() {
             set_roi,
             set_preview_enabled,
             set_capture_mode,
+            set_sound_enabled,
+            stop_alarm,
             start_window_pick,
         ])
         .run(tauri::generate_context!())

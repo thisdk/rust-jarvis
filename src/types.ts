@@ -49,6 +49,8 @@ export interface MonitorState {
   roi: RoiConfig;
   previewEnabled: boolean;
   previewJpegBase64: string | null;
+  soundEnabled: boolean;
+  alarmRinging: boolean;
   lastError: string | null;
 }
 

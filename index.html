@@ -111,7 +111,14 @@
             <span id="param-capture">待机</span>
           </div>
         </div>
-        <button id="debug-toggle-btn" type="button" class="chip-btn">调试</button>
+        <div class="footer-actions">
+          <button id="stop-alarm-btn" type="button" class="stop-alarm-btn hidden">停止响铃</button>
+          <label class="sound-toggle" title="检测到新喇叭后连续“嘀嘀嘀”提示 20 秒">
+            <input id="sound-toggle" type="checkbox" />
+            <span>提示音</span>
+          </label>
+          <button id="debug-toggle-btn" type="button" class="chip-btn">调试</button>
+        </div>
       </footer>
 
       <section id="debug-drawer" class="debug-drawer hidden">

@@ -102,6 +102,8 @@ pub struct MonitorState {
     pub roi: RoiConfig,
     pub preview_enabled: bool,
     pub preview_jpeg_base64: Option<String>,
+    pub sound_enabled: bool,
+    pub alarm_ringing: bool,
     pub last_error: Option<String>,
 }
 
@@ -120,6 +122,8 @@ impl Default for MonitorState {
             roi: RoiConfig::default(),
             preview_enabled: false,
             preview_jpeg_base64: None,
+            sound_enabled: false,
+            alarm_ringing: false,
             last_error: None,
         }
     }

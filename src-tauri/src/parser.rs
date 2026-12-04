@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::models::MegaphoneMessage;
 
 const ANCHOR_MARKER: &str = "玩家的消息";
@@ -238,56 +240,100 @@ pub fn parse_megaphone_blocks(blocks: &[DetectedBlock]) -> Option<MegaphoneMessa
     })
 }
 
-/// Smooths live megaphone state so brief particle occlusions do not flicker,
-/// while disappearing cleanly after `clear_after_misses` consecutive empty frames.
+/// Result emitted by [`MegaphoneTracker::update`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackerUpdate {
+    pub current: Option<MegaphoneMessage>,
+    pub is_new_alert: bool,
+}
+
+/// Multi-frame consensus tracker that filters single-frame OCR errors (damage numbers,
+/// particle occlusion) before confirming a banner message, and clears after
+/// `clear_after_misses` consecutive empty frames.
 #[derive(Debug, Clone)]
 pub struct MegaphoneTracker {
-    current: Option<MegaphoneMessage>,
+    recent: VecDeque<MegaphoneMessage>,
+    confirmed: Option<MegaphoneMessage>,
+    last_alerted_key: Option<(String, String)>,
     miss_count: u32,
+    confirm_frames: usize,
+    window_size: usize,
     clear_after_misses: u32,
 }
 
 impl Default for MegaphoneTracker {
     fn default() -> Self {
-        Self::new(3)
+        Self::new(2, 3)
     }
 }
 
 impl MegaphoneTracker {
-    pub fn new(clear_after_misses: u32) -> Self {
+    pub fn new(confirm_frames: usize, clear_after_misses: u32) -> Self {
+        let confirm = confirm_frames.max(1);
         Self {
-            current: None,
+            recent: VecDeque::with_capacity(confirm.max(3)),
+            confirmed: None,
+            last_alerted_key: None,
             miss_count: 0,
+            confirm_frames: confirm,
+            window_size: confirm.max(3),
             clear_after_misses: clear_after_misses.max(1),
         }
     }
 
-    pub fn update(&mut self, detected: Option<MegaphoneMessage>) -> Option<MegaphoneMessage> {
+    pub fn update(&mut self, detected: Option<MegaphoneMessage>) -> TrackerUpdate {
+        let mut is_new_alert = false;
+
         match detected {
             Some(msg) => {
-                self.current = Some(msg);
                 self.miss_count = 0;
-            }
-            None => {
-                if self.current.is_some() {
-                    self.miss_count += 1;
-                    if self.miss_count >= self.clear_after_misses {
-                        self.current = None;
-                        self.miss_count = 0;
+                self.recent.push_back(msg.clone());
+                while self.recent.len() > self.window_size {
+                    self.recent.pop_front();
+                }
+
+                let matches = self
+                    .recent
+                    .iter()
+                    .filter(|item| item.sender == msg.sender && item.content == msg.content)
+                    .count();
+
+                if matches >= self.confirm_frames {
+                    let key = (msg.sender.clone(), msg.content.clone());
+                    self.confirmed = Some(msg);
+                    if self.last_alerted_key.as_ref() != Some(&key) {
+                        self.last_alerted_key = Some(key);
+                        is_new_alert = true;
                     }
                 }
             }
+            None => {
+                self.miss_count += 1;
+                if self.confirmed.is_some() {
+                    if self.miss_count >= self.clear_after_misses {
+                        self.clear();
+                    }
+                } else if self.miss_count >= 2 {
+                    self.recent.clear();
+                }
+            }
         }
-        self.current.clone()
+
+        TrackerUpdate {
+            current: self.confirmed.clone(),
+            is_new_alert,
+        }
     }
 
     pub fn clear(&mut self) {
-        self.current = None;
+        self.recent.clear();
+        self.confirmed = None;
+        self.last_alerted_key = None;
         self.miss_count = 0;
     }
 
     pub fn current(&self) -> Option<&MegaphoneMessage> {
-        self.current.as_ref()
+        self.confirmed.as_ref()
     }
 }
 
@@ -348,19 +394,65 @@ mod tests {
         assert!(parse_megaphone_blocks(&blocks).is_none());
     }
 
-    #[test]
-    fn tracker_clears_after_configured_misses() {
-        let mut tracker = MegaphoneTracker::new(3);
-        let msg = MegaphoneMessage {
-            sender: "测试玩家A".to_string(),
-            content: "2".to_string(),
-            raw_text: "测试玩家A 玩家的消息：2".to_string(),
+    fn make_msg(sender: &str, content: &str) -> MegaphoneMessage {
+        MegaphoneMessage {
+            sender: sender.to_string(),
+            content: content.to_string(),
+            raw_text: format!("{sender} 玩家的消息：{content}"),
             confidence: 0.99,
-        };
+        }
+    }
 
-        assert!(tracker.update(Some(msg.clone())).is_some());
-        assert!(tracker.update(None).is_some()); // miss 1
-        assert!(tracker.update(None).is_some()); // miss 2
-        assert!(tracker.update(None).is_none()); // miss 3 -> cleared
+    #[test]
+    fn tracker_requires_multi_frame_consensus_and_alerts_once() {
+        let mut tracker = MegaphoneTracker::new(2, 3);
+        let msg = make_msg("测试玩家A", "2");
+
+        // Single-frame glitch is ignored
+        let u1 = tracker.update(Some(make_msg("测试玩家A", "2999")));
+        assert!(u1.current.is_none());
+        assert!(!u1.is_new_alert);
+
+        // First real frame is buffered pending confirmation
+        let u2 = tracker.update(Some(msg.clone()));
+        assert!(u2.current.is_none());
+        assert!(!u2.is_new_alert);
+
+        // Second matching frame confirms & triggers alert once
+        let u3 = tracker.update(Some(msg.clone()));
+        assert_eq!(u3.current.as_ref(), Some(&msg));
+        assert!(u3.is_new_alert);
+
+        // Subsequent identical frame stays displayed without re-triggering
+        let u4 = tracker.update(Some(msg));
+        assert!(u4.current.is_some());
+        assert!(!u4.is_new_alert);
+    }
+
+    #[test]
+    fn tracker_tolerates_middle_corrupted_frame_in_window() {
+        let mut tracker = MegaphoneTracker::new(2, 3);
+        let msg = make_msg("测试玩家A", "5");
+
+        assert!(tracker.update(Some(msg.clone())).current.is_none());
+        assert!(tracker.update(Some(make_msg("测试玩家A", "155"))).current.is_none());
+        let u3 = tracker.update(Some(msg.clone()));
+        assert_eq!(u3.current, Some(msg));
+        assert!(u3.is_new_alert);
+    }
+
+    #[test]
+    fn tracker_clears_after_misses_and_re_alerts_on_next_banner() {
+        let mut tracker = MegaphoneTracker::new(2, 3);
+        let msg = make_msg("测试玩家A", "2");
+
+        assert!(!tracker.update(Some(msg.clone())).is_new_alert);
+        assert!(tracker.update(Some(msg.clone())).is_new_alert);
+        assert!(tracker.update(None).current.is_some()); // miss 1
+        assert!(tracker.update(None).current.is_some()); // miss 2
+        assert!(tracker.update(None).current.is_none()); // miss 3 -> cleared
+
+        assert!(!tracker.update(Some(msg.clone())).is_new_alert);
+        assert!(tracker.update(Some(msg)).is_new_alert);
     }
 }

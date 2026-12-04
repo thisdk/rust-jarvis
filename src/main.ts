@@ -39,6 +39,8 @@ const paramRes = document.getElementById("param-res") as HTMLSpanElement;
 const paramCapture = document.getElementById("param-capture") as HTMLSpanElement;
 
 const debugToggleBtn = document.getElementById("debug-toggle-btn") as HTMLButtonElement;
+const soundToggle = document.getElementById("sound-toggle") as HTMLInputElement;
+const stopAlarmBtn = document.getElementById("stop-alarm-btn") as HTMLButtonElement;
 const debugDrawer = document.getElementById("debug-drawer") as HTMLElement;
 const captureModeSelect = document.getElementById("capture-mode-select") as HTMLSelectElement;
 const roiResetBtn = document.getElementById("roi-reset-btn") as HTMLButtonElement;
@@ -211,6 +213,8 @@ function applyState(state: MonitorState): void {
   renderStatusPill(state);
   renderStage(state);
   renderParams(state);
+  soundToggle.checked = state.soundEnabled;
+  stopAlarmBtn.classList.toggle("hidden", !state.alarmRinging);
   renderDebug(state);
 }
 
@@ -351,6 +355,14 @@ debugToggleBtn.addEventListener("click", async () => {
   } catch {
     // Ignore resize failure outside Tauri runtime
   }
+});
+
+soundToggle.addEventListener("change", () => {
+  invoke("set_sound_enabled", { enabled: soundToggle.checked }).catch(console.error);
+});
+
+stopAlarmBtn.addEventListener("click", () => {
+  invoke("stop_alarm").catch(console.error);
 });
 
 captureModeSelect.addEventListener("change", () => {
