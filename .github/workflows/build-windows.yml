@@ -1,0 +1,107 @@
+name: Build Windows App
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Cache PaddleOCR v5 ONNX models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: pp-ocrv5-models-v1
+
+      - name: Download PaddleOCR v5 models if needed
+        run: |
+          $required = @(
+            "models/ch_PP-OCRv5_mobile_det.onnx",
+            "models/ch_ppocr_mobile_v2.0_cls_infer.onnx",
+            "models/ch_PP-OCRv5_rec_mobile_infer.onnx"
+          )
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing.Count -gt 0) {
+            $zipPath = Join-Path $env:RUNNER_TEMP "Paddle.OCR.V5.zip"
+            Invoke-WebRequest -Uri "https://github.com/mg-chao/paddle-ocr-rs/releases/download/onnx_models/Paddle.OCR.V5.zip" -OutFile $zipPath
+            Expand-Archive -Path $zipPath -DestinationPath "." -Force
+          }
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) {
+              throw "Missing required model file: $f"
+            }
+          }
+
+      - name: Install frontend dependencies and build H5
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit and OCR engine tests
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --no-run
+          New-Item -ItemType Directory -Force -Path "src-tauri/target/debug/deps" | Out-Null
+          Get-ChildItem -Path "src-tauri/target/debug" -Filter "*.dll" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "src-tauri/target/debug/deps/" -Force
+          $env:JARVIS_MODELS_DIR = "$PWD\models"
+          $env:PATH = "$PWD\src-tauri\target\debug;$PWD\src-tauri\target\debug\deps;$env:PATH"
+          cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
+
+      - name: Build Tauri release executable
+        run: npx tauri build --no-bundle
+
+      - name: Package portable Windows archive
+        run: |
+          $pkgDir = "dist-portable/rust-jarvis-win-x64"
+          $modelsOut = Join-Path $pkgDir "models"
+          New-Item -ItemType Directory -Force -Path $modelsOut | Out-Null
+
+          $exePath = "src-tauri/target/release/rust-jarvis.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Release executable not found: $exePath"
+          }
+          Copy-Item $exePath -Destination $pkgDir -Force
+
+          Get-ChildItem -Path "src-tauri/target/release" -Filter "*.dll" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $pkgDir -Force
+          if (-not (Get-ChildItem -Path $pkgDir -Filter "onnxruntime*.dll")) {
+            Get-ChildItem -Path "src-tauri/target/release/deps" -Filter "onnxruntime*.dll" -ErrorAction SilentlyContinue |
+              Copy-Item -Destination $pkgDir -Force
+          }
+
+          Copy-Item "models/*.onnx" -Destination $modelsOut -Force
+          Get-ChildItem -Recurse $pkgDir | Select-Object FullName, Length
+
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath "dist-portable/rust-jarvis-win-x64.zip" -Force
+
+      - name: Upload build artifact to GitHub Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-jarvis-win-x64
+          path: dist-portable/rust-jarvis-win-x64.zip
+          retention-days: 30
+          if-no-files-found: error

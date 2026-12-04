@@ -1,0 +1,137 @@
+use serde::{Deserialize, Serialize};
+
+/// Information about a bound or candidate target window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+    pub pid: u32,
+    pub client_width: u32,
+    pub client_height: u32,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub dpi: u32,
+    pub is_minimized: bool,
+    pub is_valid: bool,
+}
+
+/// Parsed megaphone message extracted from the game banner.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MegaphoneMessage {
+    pub sender: String,
+    pub content: String,
+    pub raw_text: String,
+    pub confidence: f32,
+}
+
+/// Normalized client-area ROI ratios in [0.0, 1.0].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoiConfig {
+    pub x_ratio: f32,
+    pub y_ratio: f32,
+    pub w_ratio: f32,
+    pub h_ratio: f32,
+}
+
+impl Default for RoiConfig {
+    fn default() -> Self {
+        Self {
+            x_ratio: 0.14,
+            y_ratio: 0.18,
+            w_ratio: 0.72,
+            h_ratio: 0.22,
+        }
+    }
+}
+
+impl RoiConfig {
+    /// Clamps ROI ratios to safe non-empty ranges inside the client image.
+    pub fn clamped(self) -> Self {
+        let x = self.x_ratio.clamp(0.0, 0.90);
+        let y = self.y_ratio.clamp(0.0, 0.90);
+        let w = self.w_ratio.clamp(0.10, 1.0 - x);
+        let h = self.h_ratio.clamp(0.05, 1.0 - y);
+        Self {
+            x_ratio: x,
+            y_ratio: y,
+            w_ratio: w,
+            h_ratio: h,
+        }
+    }
+}
+
+/// User preference for Windows screen capture backend.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureModePreference {
+    #[default]
+    Auto,
+    PrintWindow,
+}
+
+/// Current monitor lifecycle status displayed by the UI.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorStatus {
+    #[default]
+    Unbound,
+    LoadingEngine,
+    Monitoring,
+    Minimized,
+    WindowClosed,
+    Error,
+}
+
+/// Full UI snapshot emitted from Rust to the H5 frontend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorState {
+    pub status: MonitorStatus,
+    pub engine_ready: bool,
+    pub engine_error: Option<String>,
+    pub window: Option<WindowInfo>,
+    pub megaphone: Option<MegaphoneMessage>,
+    pub capture_backend: String,
+    pub capture_mode: CaptureModePreference,
+    pub fps: f32,
+    pub ocr_ms: u64,
+    pub roi: RoiConfig,
+    pub preview_enabled: bool,
+    pub preview_jpeg_base64: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for MonitorState {
+    fn default() -> Self {
+        Self {
+            status: MonitorStatus::LoadingEngine,
+            engine_ready: false,
+            engine_error: None,
+            window: None,
+            megaphone: None,
+            capture_backend: String::new(),
+            capture_mode: CaptureModePreference::Auto,
+            fps: 0.0,
+            ocr_ms: 0,
+            roi: RoiConfig::default(),
+            preview_enabled: false,
+            preview_jpeg_base64: None,
+            last_error: None,
+        }
+    }
+}
+
+/// Lightweight window preview emitted while dragging the crosshair picker.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PickerHoverInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+    pub client_width: u32,
+    pub client_height: u32,
+}

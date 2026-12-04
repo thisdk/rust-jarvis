@@ -1,0 +1,402 @@
+import "./style.css";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import type {
+  CaptureModePreference,
+  MonitorState,
+  PickerHoverInfo,
+  RoiConfig,
+  WindowInfo,
+} from "./types";
+
+const DEFAULT_ROI: RoiConfig = {
+  xRatio: 0.14,
+  yRatio: 0.18,
+  wRatio: 0.72,
+  hRatio: 0.22,
+};
+
+const pickerBtn = document.getElementById("picker-btn") as HTMLButtonElement;
+const pickerLabel = document.getElementById("picker-label") as HTMLSpanElement;
+const listBtn = document.getElementById("list-btn") as HTMLButtonElement;
+const unbindBtn = document.getElementById("unbind-btn") as HTMLButtonElement;
+const pinBtn = document.getElementById("pin-btn") as HTMLButtonElement;
+const statusPill = document.getElementById("status-pill") as HTMLSpanElement;
+
+const windowPopover = document.getElementById("window-popover") as HTMLDivElement;
+const refreshWindowsBtn = document.getElementById("refresh-windows-btn") as HTMLButtonElement;
+const windowListEl = document.getElementById("window-list") as HTMLDivElement;
+
+const megaphoneCard = document.getElementById("megaphone-card") as HTMLElement;
+const megaphoneSender = document.getElementById("megaphone-sender") as HTMLSpanElement;
+const megaphoneContent = document.getElementById("megaphone-content") as HTMLDivElement;
+const copyBtn = document.getElementById("copy-btn") as HTMLButtonElement;
+const stageHint = document.getElementById("stage-hint") as HTMLDivElement;
+
+const paramWindow = document.getElementById("param-window") as HTMLSpanElement;
+const paramRes = document.getElementById("param-res") as HTMLSpanElement;
+const paramCapture = document.getElementById("param-capture") as HTMLSpanElement;
+
+const debugToggleBtn = document.getElementById("debug-toggle-btn") as HTMLButtonElement;
+const debugDrawer = document.getElementById("debug-drawer") as HTMLElement;
+const captureModeSelect = document.getElementById("capture-mode-select") as HTMLSelectElement;
+const roiResetBtn = document.getElementById("roi-reset-btn") as HTMLButtonElement;
+
+const roiXInput = document.getElementById("roi-x") as HTMLInputElement;
+const roiYInput = document.getElementById("roi-y") as HTMLInputElement;
+const roiWInput = document.getElementById("roi-w") as HTMLInputElement;
+const roiHInput = document.getElementById("roi-h") as HTMLInputElement;
+const roiXVal = document.getElementById("roi-x-val") as HTMLElement;
+const roiYVal = document.getElementById("roi-y-val") as HTMLElement;
+const roiWVal = document.getElementById("roi-w-val") as HTMLElement;
+const roiHVal = document.getElementById("roi-h-val") as HTMLElement;
+
+const roiPreviewImg = document.getElementById("roi-preview-img") as HTMLImageElement;
+const roiPreviewEmpty = document.getElementById("roi-preview-empty") as HTMLDivElement;
+
+let isPicking = false;
+let isPinned = false;
+let debugExpanded = false;
+let currentState: MonitorState | null = null;
+let roiPushTimer: number | null = null;
+
+function setPickingUi(active: boolean, text?: string): void {
+  isPicking = active;
+  pickerBtn.classList.toggle("picking", active);
+  pickerLabel.textContent = active
+    ? (text ?? "拖动到游戏窗口松开")
+    : "按住拖动锚定窗口";
+}
+
+function renderStatusPill(state: MonitorState): void {
+  statusPill.className = "status-pill";
+  if (!state.engineReady && !state.engineError && state.status === "loading_engine") {
+    statusPill.textContent = "引擎加载中";
+    statusPill.classList.add("status-loading");
+    return;
+  }
+  switch (state.status) {
+    case "unbound":
+      statusPill.textContent = "未绑定";
+      statusPill.classList.add("status-unbound");
+      break;
+    case "loading_engine":
+      statusPill.textContent = "引擎加载中";
+      statusPill.classList.add("status-loading");
+      break;
+    case "monitoring":
+      statusPill.textContent = "监控中";
+      statusPill.classList.add("status-monitoring");
+      break;
+    case "minimized":
+      statusPill.textContent = "已最小化";
+      statusPill.classList.add("status-warn");
+      break;
+    case "window_closed":
+      statusPill.textContent = "窗口已关闭";
+      statusPill.classList.add("status-error");
+      break;
+    case "error":
+      statusPill.textContent = "出错";
+      statusPill.classList.add("status-error");
+      break;
+  }
+}
+
+function renderStage(state: MonitorState): void {
+  if (state.megaphone) {
+    megaphoneSender.textContent = state.megaphone.sender;
+    megaphoneContent.textContent = state.megaphone.content;
+    megaphoneCard.classList.remove("hidden");
+    stageHint.classList.add("hidden");
+    return;
+  }
+
+  // Strict live-sync: hide card when no active megaphone exists
+  megaphoneCard.classList.add("hidden");
+  megaphoneSender.textContent = "";
+  megaphoneContent.textContent = "";
+
+  if (state.engineError) {
+    stageHint.textContent = `OCR 引擎异常: ${state.engineError}`;
+    stageHint.classList.remove("hidden");
+  } else if (state.status === "unbound") {
+    stageHint.textContent = "按住左上角准星并拖动到游戏窗口松开以绑定";
+    stageHint.classList.remove("hidden");
+  } else if (state.status === "loading_engine") {
+    stageHint.textContent = "正在加载 OCR 识别模型…";
+    stageHint.classList.remove("hidden");
+  } else if (state.status === "minimized") {
+    stageHint.textContent = "目标窗口已最小化，恢复窗口后自动继续监测";
+    stageHint.classList.remove("hidden");
+  } else if (state.status === "window_closed") {
+    stageHint.textContent = "目标窗口已关闭，请重新锚定窗口";
+    stageHint.classList.remove("hidden");
+  } else if (state.status === "error" && state.lastError) {
+    stageHint.textContent = state.lastError;
+    stageHint.classList.remove("hidden");
+  } else {
+    // Bound and actively monitoring, no megaphone present -> keep stage clean & quiet
+    stageHint.textContent = "";
+    stageHint.classList.add("hidden");
+  }
+}
+
+function renderParams(state: MonitorState): void {
+  const win = state.window;
+  if (win) {
+    const titleText = win.title || "(无标题窗口)";
+    paramWindow.textContent = win.processName
+      ? `${titleText} · ${win.processName}`
+      : titleText;
+    const scalePct = Math.round((win.dpi / 96) * 100);
+    paramRes.textContent = `${win.clientWidth} × ${win.clientHeight} · ${scalePct}%`;
+  } else {
+    paramWindow.textContent = "未绑定窗口";
+    paramRes.textContent = "— × —";
+  }
+
+  if (state.status === "monitoring") {
+    const backendLabel = state.captureBackend || "-";
+    const fpsText = state.fps > 0 ? `${state.fps.toFixed(1)} FPS` : "-- FPS";
+    const ocrText = state.ocrMs > 0 ? `${state.ocrMs}ms` : "--ms";
+    paramCapture.textContent = `${backendLabel} · ${fpsText} · ${ocrText}`;
+  } else if (state.status === "minimized") {
+    paramCapture.textContent = "已暂停 (最小化)";
+  } else if (state.status === "window_closed") {
+    paramCapture.textContent = "窗口已关闭";
+  } else {
+    paramCapture.textContent = "待机";
+  }
+
+  unbindBtn.classList.toggle("hidden", !win);
+}
+
+function syncRoiControls(roi: RoiConfig): void {
+  const x = Math.round(roi.xRatio * 100);
+  const y = Math.round(roi.yRatio * 100);
+  const w = Math.round(roi.wRatio * 100);
+  const h = Math.round(roi.hRatio * 100);
+
+  if (document.activeElement !== roiXInput) roiXInput.value = String(x);
+  if (document.activeElement !== roiYInput) roiYInput.value = String(y);
+  if (document.activeElement !== roiWInput) roiWInput.value = String(w);
+  if (document.activeElement !== roiHInput) roiHInput.value = String(h);
+
+  roiXVal.textContent = `${x}%`;
+  roiYVal.textContent = `${y}%`;
+  roiWVal.textContent = `${w}%`;
+  roiHVal.textContent = `${h}%`;
+}
+
+function renderDebug(state: MonitorState): void {
+  if (document.activeElement !== captureModeSelect) {
+    captureModeSelect.value = state.captureMode;
+  }
+  syncRoiControls(state.roi);
+
+  if (debugExpanded && state.previewJpegBase64) {
+    roiPreviewImg.src = `data:image/jpeg;base64,${state.previewJpegBase64}`;
+    roiPreviewImg.classList.remove("hidden");
+    roiPreviewEmpty.classList.add("hidden");
+  } else {
+    roiPreviewImg.classList.add("hidden");
+    roiPreviewEmpty.classList.remove("hidden");
+  }
+}
+
+function applyState(state: MonitorState): void {
+  currentState = state;
+  renderStatusPill(state);
+  renderStage(state);
+  renderParams(state);
+  renderDebug(state);
+}
+
+async function refreshWindowList(): Promise<void> {
+  windowListEl.innerHTML = '<div class="window-item-meta" style="padding:6px;">加载窗口列表中…</div>';
+  try {
+    const windows = await invoke<WindowInfo[]>("list_windows");
+    windowListEl.innerHTML = "";
+    if (windows.length === 0) {
+      windowListEl.innerHTML = '<div class="window-item-meta" style="padding:6px;">未发现可用窗口</div>';
+      return;
+    }
+    for (const w of windows) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "window-item";
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "window-item-title";
+      titleSpan.textContent = w.title || "(无标题)";
+
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "window-item-meta";
+      metaSpan.textContent = `${w.processName || "app"} · ${w.clientWidth}×${w.clientHeight}`;
+
+      item.append(titleSpan, metaSpan);
+      item.addEventListener("click", async () => {
+        windowPopover.classList.add("hidden");
+        await invoke("bind_window", { hwnd: w.hwnd });
+      });
+      windowListEl.appendChild(item);
+    }
+  } catch (err) {
+    windowListEl.innerHTML = `<div class="window-item-meta" style="padding:6px;">读取失败: ${String(err)}</div>`;
+  }
+}
+
+function scheduleRoiPush(): void {
+  const roi: RoiConfig = {
+    xRatio: Number(roiXInput.value) / 100,
+    yRatio: Number(roiYInput.value) / 100,
+    wRatio: Number(roiWInput.value) / 100,
+    hRatio: Number(roiHInput.value) / 100,
+  };
+  roiXVal.textContent = `${roiXInput.value}%`;
+  roiYVal.textContent = `${roiYInput.value}%`;
+  roiWVal.textContent = `${roiWInput.value}%`;
+  roiHVal.textContent = `${roiHInput.value}%`;
+
+  if (roiPushTimer !== null) {
+    window.clearTimeout(roiPushTimer);
+  }
+  roiPushTimer = window.setTimeout(() => {
+    invoke("set_roi", { roi }).catch(console.error);
+  }, 60);
+}
+
+// Pointer drag-to-bind
+pickerBtn.addEventListener("mousedown", async (e) => {
+  if (e.button !== 0 || isPicking) return;
+  e.preventDefault();
+  windowPopover.classList.add("hidden");
+  setPickingUi(true);
+  try {
+    await invoke("start_window_pick");
+  } catch (err) {
+    console.error("start_window_pick failed:", err);
+    setPickingUi(false);
+  }
+});
+
+listBtn.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  const willOpen = windowPopover.classList.contains("hidden");
+  windowPopover.classList.toggle("hidden", !willOpen);
+  if (willOpen) {
+    await refreshWindowList();
+  }
+});
+
+refreshWindowsBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  refreshWindowList().catch(console.error);
+});
+
+document.addEventListener("click", (e) => {
+  if (!windowPopover.classList.contains("hidden")) {
+    const target = e.target as Node;
+    if (!windowPopover.contains(target) && target !== listBtn) {
+      windowPopover.classList.add("hidden");
+    }
+  }
+});
+
+unbindBtn.addEventListener("click", async () => {
+  await invoke("unbind_window").catch(console.error);
+});
+
+pinBtn.addEventListener("click", async () => {
+  const next = !isPinned;
+  try {
+    await getCurrentWindow().setAlwaysOnTop(next);
+    isPinned = next;
+    pinBtn.classList.toggle("active", isPinned);
+  } catch (err) {
+    console.error("setAlwaysOnTop failed:", err);
+  }
+});
+
+copyBtn.addEventListener("click", async () => {
+  const msg = currentState?.megaphone;
+  if (!msg) return;
+  try {
+    await navigator.clipboard.writeText(`${msg.sender}: ${msg.content}`);
+    copyBtn.textContent = "已复制";
+    window.setTimeout(() => {
+      copyBtn.textContent = "复制";
+    }, 1200);
+  } catch (err) {
+    console.error("clipboard write failed:", err);
+  }
+});
+
+debugToggleBtn.addEventListener("click", async () => {
+  debugExpanded = !debugExpanded;
+  debugToggleBtn.classList.toggle("active", debugExpanded);
+  debugDrawer.classList.toggle("hidden", !debugExpanded);
+
+  await invoke("set_preview_enabled", { enabled: debugExpanded }).catch(console.error);
+
+  try {
+    const win = getCurrentWindow();
+    const factor = await win.scaleFactor();
+    const phys = await win.innerSize();
+    const logicalW = Math.max(380, Math.round(phys.width / factor));
+    const targetH = debugExpanded ? 520 : 320;
+    await win.setSize(new LogicalSize(logicalW, targetH));
+  } catch {
+    // Ignore resize failure outside Tauri runtime
+  }
+});
+
+captureModeSelect.addEventListener("change", () => {
+  const mode = captureModeSelect.value as CaptureModePreference;
+  invoke("set_capture_mode", { mode }).catch(console.error);
+});
+
+roiResetBtn.addEventListener("click", () => {
+  syncRoiControls(DEFAULT_ROI);
+  invoke("set_roi", { roi: DEFAULT_ROI }).catch(console.error);
+});
+
+for (const input of [roiXInput, roiYInput, roiWInput, roiHInput]) {
+  input.addEventListener("input", scheduleRoiPush);
+}
+
+async function init(): Promise<void> {
+  await listen<MonitorState>("monitor-state", (event) => {
+    applyState(event.payload);
+  });
+
+  await listen<PickerHoverInfo | null>("picker-hover", (event) => {
+    if (!isPicking) return;
+    const info = event.payload;
+    if (info) {
+      const label = info.title || info.processName || `HWND ${info.hwnd}`;
+      setPickingUi(true, `目标: ${label}`);
+    } else {
+      setPickingUi(true, "拖动到游戏窗口松开");
+    }
+  });
+
+  await listen("picker-complete", () => {
+    setPickingUi(false);
+  });
+
+  await listen("picker-cancelled", () => {
+    setPickingUi(false);
+  });
+
+  try {
+    const initial = await invoke<MonitorState>("get_state");
+    applyState(initial);
+  } catch (err) {
+    console.error("get_state failed:", err);
+  }
+}
+
+init().catch(console.error);
