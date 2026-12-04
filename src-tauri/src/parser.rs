@@ -199,18 +199,24 @@ pub fn parse_megaphone_blocks(blocks: &[DetectedBlock]) -> Option<MegaphoneMessa
     let mut total_score = anchor_line.avg_score;
     let mut line_count = 1usize;
     let mut prev_y_max = anchor_line.y_max;
-    let x_margin = (anchor_line.height * 4.0).max(80.0) as u32;
-    let max_gap_y = (anchor_line.height * 1.8).max(16.0) as u32;
+    let max_gap_y = (anchor_line.height * 0.9).max(12.0) as u32;
+    let min_h = anchor_line.height * 0.6;
+    let max_h = anchor_line.height * 1.45;
 
     for candidate in lines.iter().skip(anchor_idx + 1).take(MAX_CONTINUATION_LINES) {
         if find_anchor_split(&candidate.text).is_some() {
             break;
         }
-        // Only merge lines tightly aligned vertically and horizontally with the banner.
+        // Only merge lines tightly aligned vertically, horizontally, and in font size with the banner.
         let gap_y = candidate.y_min.saturating_sub(prev_y_max);
-        let overlaps_x = candidate.x_max >= anchor_line.x_min.saturating_sub(x_margin)
-            && candidate.x_min <= anchor_line.x_max.saturating_add(x_margin);
-        if gap_y > max_gap_y || !overlaps_x || (candidate.y_center - anchor_line.y_center) <= 0.0 {
+        let overlaps_x =
+            candidate.x_max >= anchor_line.x_min && candidate.x_min <= anchor_line.x_max;
+        let similar_height = candidate.height >= min_h && candidate.height <= max_h;
+        if gap_y > max_gap_y
+            || !overlaps_x
+            || !similar_height
+            || (candidate.y_center - anchor_line.y_center) <= 0.0
+        {
             break;
         }
         append_wrapped_line(&mut content, &candidate.text);

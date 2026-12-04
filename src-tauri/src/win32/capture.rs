@@ -192,7 +192,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             }
         }
 
-        let mut fb = frame.buffer()?;
+        let fb = frame.buffer()?;
         let fw = fb.width();
         let fh = fb.height();
         if fw == 0 || fh == 0 {
