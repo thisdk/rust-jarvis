@@ -114,8 +114,35 @@ jobs:
           Copy-Item "ort-runtime/onnxruntime_providers_shared.dll" -Destination $pkgDir -Force
           Copy-Item "models/*.onnx" -Destination $modelsOut -Force
 
+          # Bundle MSVC 2015-2022 x64 CRT DLLs so clean Windows 10 LTSC 2019 (1809) runs without preinstalled VC++ Redist
+          $crtSearchDirs = @()
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -property installationPath 2>$null | Select-Object -First 1
+            if ($vsPath) {
+              $crtSearchDirs += Get-ChildItem -Path (Join-Path $vsPath "VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT") -Directory -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending |
+                Select-Object -ExpandProperty FullName
+            }
+          }
+          $crtSearchDirs += "$env:SystemRoot\System32"
+
+          $requiredCrt = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")
+          $optionalCrt = @("msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "concrt140.dll")
+
+          foreach ($dll in ($requiredCrt + $optionalCrt)) {
+            $src = $crtSearchDirs | ForEach-Object { Join-Path $_ $dll } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($src) {
+              Copy-Item $src -Destination $pkgDir -Force
+            } elseif ($dll -in $requiredCrt) {
+              throw "Missing required MSVC CRT DLL: $dll (searched: $($crtSearchDirs -join ', '))"
+            }
+          }
+
           $auditScript = @'
-          import struct
+          import glob, os, struct
+
+          pkg_dir = "dist-portable/rust-jarvis-win-x64"
 
           def list_pe_imports(path):
               pe = open(path, "rb").read()
@@ -154,16 +181,23 @@ jobs:
               return imports
 
           forbidden = {"dxcore.dll", "d3d12.dll", "directml.dll"}
-          for target in [
-              "dist-portable/rust-jarvis-win-x64/rust-jarvis.exe",
-              "dist-portable/rust-jarvis-win-x64/onnxruntime.dll",
-          ]:
+          bundled = {f.lower() for f in os.listdir(pkg_dir) if f.lower().endswith(".dll")}
+          targets = [os.path.join(pkg_dir, "rust-jarvis.exe")] + sorted(glob.glob(os.path.join(pkg_dir, "*.dll")))
+
+          for target in targets:
               imps = list_pe_imports(target)
               print(f"PE imports for {target}: {imps}")
               bad = [i for i in imps if i.lower() in forbidden]
               if bad:
                   raise RuntimeError(f"Forbidden GPU/Win10-1903 DLL imports in {target}: {bad}")
-          print("PE import audit passed: zero dxcore/d3d12/DirectML dependencies.")
+              missing_crt = [
+                  i for i in imps
+                  if i.lower().startswith(("vcruntime", "msvcp", "concrt", "onnxruntime"))
+                  and i.lower() not in bundled
+              ]
+              if missing_crt:
+                  raise RuntimeError(f"Unbundled CRT/ORT DLL imports in {target}: {missing_crt}")
+          print("PE import audit passed: zero dxcore/d3d12/DirectML dependencies and all CRT/ORT DLLs bundled.")
           '@
           $auditScript | python -
           if ($LASTEXITCODE -ne 0) {

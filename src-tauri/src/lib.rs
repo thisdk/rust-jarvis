@@ -20,7 +20,10 @@ use crate::alarm::{AlarmController, AlarmKind};
 use crate::models::{
     CaptureModePreference, MonitorState, MonitorStatus, PreviewTarget, RoiConfig, WindowInfo,
 };
-use crate::ocr::{crop_roi, roi_has_meaningful_change, OcrEngine};
+use crate::ocr::{
+    chat_canvas_changed, crop_roi, extract_white_chat_canvas, roi_has_meaningful_change, OcrEngine,
+    PreparedChatCanvas,
+};
 use crate::parser::{ChatTracker, MegaphoneTracker};
 use crate::win32::capture::{capture_client_print_window, WgcSession};
 use crate::win32::window::{enumerate_visible_windows, query_window_info, start_cursor_picker};
@@ -401,6 +404,91 @@ impl OcrRegionCache {
     }
 }
 
+enum ChatTickAction {
+    Skip,
+    EmptyWhiteChat,
+    RunOcr(PreparedChatCanvas),
+}
+
+struct ChatOcrCache {
+    prev_canvas: Option<RgbImage>,
+    last_cfg: RoiConfig,
+    last_ocr_at: Option<Instant>,
+}
+
+impl ChatOcrCache {
+    fn new(initial_cfg: RoiConfig) -> Self {
+        Self {
+            prev_canvas: None,
+            last_cfg: initial_cfg,
+            last_ocr_at: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.prev_canvas = None;
+        self.last_ocr_at = None;
+    }
+
+    fn sync_cfg(&mut self, cfg: RoiConfig) {
+        if cfg != self.last_cfg {
+            self.reset();
+            self.last_cfg = cfg;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &self,
+        client_img: &RgbImage,
+        cfg: &RoiConfig,
+        refresh_interval: Duration,
+        is_pending: bool,
+        in_slot: bool,
+        is_same_wgc_frame: bool,
+        need_preview: bool,
+    ) -> (Option<RgbImage>, ChatTickAction) {
+        let force = self.last_ocr_at.is_none()
+            || is_pending
+            || self.last_ocr_at.is_some_and(|t| t.elapsed() >= refresh_interval);
+        let need_eval = in_slot && (force || !is_same_wgc_frame);
+        if !need_eval && !need_preview {
+            return (None, ChatTickAction::Skip);
+        }
+
+        let raw_crop = crop_roi(client_img, cfg);
+        if !need_eval {
+            return (Some(raw_crop), ChatTickAction::Skip);
+        }
+
+        match extract_white_chat_canvas(&raw_crop) {
+            None => (Some(raw_crop), ChatTickAction::EmptyWhiteChat),
+            Some(prepared) => {
+                let should_run = force
+                    || self
+                        .prev_canvas
+                        .as_ref()
+                        .is_none_or(|prev| chat_canvas_changed(prev, &prepared.canvas));
+                if should_run {
+                    (Some(raw_crop), ChatTickAction::RunOcr(prepared))
+                } else {
+                    (Some(raw_crop), ChatTickAction::Skip)
+                }
+            }
+        }
+    }
+
+    fn record_ran(&mut self, canvas: RgbImage) {
+        self.prev_canvas = Some(canvas);
+        self.last_ocr_at = Some(Instant::now());
+    }
+
+    fn record_empty(&mut self) {
+        self.prev_canvas = None;
+        self.last_ocr_at = Some(Instant::now());
+    }
+}
+
 fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
     std::thread::spawn(move || {
         let mut init_snap = state.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
@@ -410,12 +498,22 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
         let mut engine: Option<OcrEngine> = None;
         let mut engine_error: Option<String> = None;
 
-        match OcrEngine::new() {
-            Ok(e) => {
+        match std::panic::catch_unwind(OcrEngine::new) {
+            Ok(Ok(e)) => {
                 engine = Some(e);
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 engine_error = Some(err);
+            }
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "未知底层崩溃".to_string()
+                };
+                engine_error = Some(format!("OCR 引擎初始化崩溃: {msg}"));
             }
         }
 
@@ -429,7 +527,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
         let mut ema_fps = 0.0f32;
 
         let mut mega_cache = OcrRegionCache::new(RoiConfig::default());
-        let mut chat_cache = OcrRegionCache::new(RoiConfig::default_chat());
+        let mut chat_cache = ChatOcrCache::new(RoiConfig::default_chat());
         let mut last_wgc_seq: Option<u64> = None;
         let mut last_ocr_ms: u64 = 0;
         let mut chat_tick_counter: u64 = 0;
@@ -629,10 +727,10 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     let chat_slot = chat_tick_counter % 2 == 1
                         || chat_tracker.is_pending()
                         || chat_cache.last_ocr_at.is_none();
-                    let (chat_roi_img, run_chat) = chat_cache.prepare(
+                    let (chat_roi_img, chat_action) = chat_cache.prepare(
                         client_img.as_ref(),
                         &chat_roi,
-                        Duration::from_secs(4),
+                        Duration::from_secs(6),
                         chat_tracker.is_pending(),
                         chat_slot,
                         is_same_wgc_frame,
@@ -672,9 +770,11 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                         snap.megaphone = tracker.current().cloned();
                     }
 
-                    if run_chat {
-                        if let Some(chat_img) = chat_roi_img {
-                            match engine_ref.recognize_chat_lines(&chat_img) {
+                    let mut ran_chat = false;
+                    match chat_action {
+                        ChatTickAction::RunOcr(prepared) => {
+                            ran_chat = true;
+                            match engine_ref.recognize_prepared_chat(&prepared) {
                                 Ok(lines) => {
                                     let chat_update = chat_tracker.update(lines);
                                     snap.chat_messages = chat_update.messages;
@@ -689,13 +789,19 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                                     snap.chat_messages = chat_tracker.messages();
                                 }
                             }
-                            chat_cache.record_ran(chat_img);
+                            chat_cache.record_ran(prepared.canvas);
                         }
-                    } else {
-                        snap.chat_messages = chat_tracker.messages();
+                        ChatTickAction::EmptyWhiteChat => {
+                            let chat_update = chat_tracker.update(Vec::new());
+                            snap.chat_messages = chat_update.messages;
+                            chat_cache.record_empty();
+                        }
+                        ChatTickAction::Skip => {
+                            snap.chat_messages = chat_tracker.messages();
+                        }
                     }
 
-                    if run_mega || run_chat {
+                    if run_mega || ran_chat {
                         last_ocr_ms = ocr_start.elapsed().as_millis() as u64;
                     }
                     last_wgc_seq = frame_seq;

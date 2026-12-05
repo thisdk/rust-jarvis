@@ -22,7 +22,7 @@ const DEFAULT_CHAT_ROI: RoiConfig = {
   xRatio: 0.0,
   yRatio: 0.775,
   wRatio: 0.43,
-  hRatio: 0.13,
+  hRatio: 0.128,
 };
 
 const pickerBtn = document.getElementById("picker-btn") as HTMLButtonElement;

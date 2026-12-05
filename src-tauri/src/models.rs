@@ -55,7 +55,7 @@ impl RoiConfig {
             x_ratio: 0.0,
             y_ratio: 0.775,
             w_ratio: 0.43,
-            h_ratio: 0.130,
+            h_ratio: 0.128,
         }
     }
 

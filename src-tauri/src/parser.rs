@@ -8,6 +8,13 @@ const MAX_CONTINUATION_LINES: usize = 2;
 const MAX_CHAT_HISTORY: usize = 5;
 const MAX_CHAT_VISIBLE_LINES: usize = 8;
 
+/// Vertical span of an isolated chat line on the synthesized white-text canvas (pre-upscale).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatLineSlot {
+    pub y_min: u32,
+    pub y_max: u32,
+}
+
 /// Bounding-box text element produced by OCR, independent of the OCR backend.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DetectedBlock {
@@ -84,12 +91,24 @@ fn group_into_lines(blocks: &[DetectedBlock]) -> Vec<TextLine> {
         let b_h = block.height();
 
         if let Some(last_group) = groups.last_mut() {
-            let line_cy: f32 =
-                last_group.iter().map(|b| b.y_center()).sum::<f32>() / last_group.len() as f32;
-            let line_h: f32 =
-                last_group.iter().map(|b| b.height()).sum::<f32>() / last_group.len() as f32;
-            let tol = 0.65 * b_h.min(line_h).max(10.0);
-            if (b_cy - line_cy).abs() <= tol {
+            let group_y_min = last_group
+                .iter()
+                .map(|b| b.y_min)
+                .min()
+                .unwrap_or(block.y_min) as f32;
+            let group_y_max = last_group
+                .iter()
+                .map(|b| b.y_max)
+                .max()
+                .unwrap_or(block.y_max) as f32;
+            let group_h = (group_y_max - group_y_min).max(1.0);
+            let line_cy = 0.5 * (group_y_min + group_y_max);
+            let min_h = b_h.min(group_h);
+            let tol = 0.45 * min_h.max(8.0);
+            let overlap = (group_y_max.min(block.y_max as f32)
+                - group_y_min.max(block.y_min as f32))
+                .max(0.0);
+            if (b_cy - line_cy).abs() <= tol && overlap >= 0.30 * min_h {
                 last_group.push(block);
                 continue;
             }
@@ -439,6 +458,95 @@ pub fn parse_chat_lines(blocks: &[DetectedBlock]) -> Vec<String> {
     lines
 }
 
+/// Assigns OCR blocks onto pre-segmented vertical chat slots so adjacent users never merge.
+pub fn parse_chat_lines_by_slots(
+    blocks: &[DetectedBlock],
+    slots: &[ChatLineSlot],
+    scale: f32,
+) -> Vec<String> {
+    if slots.is_empty() || scale <= 0.0 {
+        return Vec::new();
+    }
+
+    struct ScaledSlot {
+        y0: f32,
+        y1: f32,
+        cy: f32,
+        h: f32,
+    }
+
+    let scaled: Vec<ScaledSlot> = slots
+        .iter()
+        .map(|s| {
+            let y0 = (s.y_min as f32) * scale;
+            let y1 = (s.y_max as f32) * scale;
+            ScaledSlot {
+                y0,
+                y1,
+                cy: 0.5 * (y0 + y1),
+                h: (y1 - y0).max(12.0),
+            }
+        })
+        .collect();
+
+    let mut buckets: Vec<Vec<&DetectedBlock>> = vec![Vec::new(); scaled.len()];
+
+    for block in blocks {
+        if block.score < MIN_BLOCK_SCORE || block.text.trim().is_empty() {
+            continue;
+        }
+        let b_cy = block.y_center();
+        let Some((best_idx, _)) = scaled.iter().enumerate().min_by(|(_, a), (_, b)| {
+            (b_cy - a.cy)
+                .abs()
+                .partial_cmp(&(b_cy - b.cy).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) else {
+            continue;
+        };
+
+        let slot = &scaled[best_idx];
+        if (b_cy - slot.cy).abs() > slot.h * 1.25 {
+            continue;
+        }
+        if best_idx > 0 {
+            let upper_mid = 0.5 * (scaled[best_idx - 1].y1 + slot.y0);
+            if b_cy < upper_mid {
+                continue;
+            }
+        }
+        if best_idx + 1 < scaled.len() {
+            let lower_mid = 0.5 * (slot.y1 + scaled[best_idx + 1].y0);
+            if b_cy > lower_mid {
+                continue;
+            }
+        }
+
+        buckets[best_idx].push(block);
+    }
+
+    let mut lines: Vec<String> = buckets
+        .into_iter()
+        .filter_map(|mut bucket| {
+            if bucket.is_empty() {
+                return None;
+            }
+            bucket.sort_by_key(|b| b.x_min);
+            let text = join_inline_blocks(&bucket).trim().to_string();
+            if text.chars().filter(|c| !c.is_whitespace()).count() < 2 {
+                return None;
+            }
+            Some(text)
+        })
+        .collect();
+
+    if lines.len() > MAX_CHAT_VISIBLE_LINES {
+        let excess = lines.len() - MAX_CHAT_VISIBLE_LINES;
+        lines.drain(..excess);
+    }
+    lines
+}
+
 fn normalize_chat_chars(s: &str) -> Vec<char> {
     s.chars()
         .filter(|c| !c.is_whitespace())
@@ -557,6 +665,7 @@ pub struct ChatTracker {
     baseline_lines: Vec<String>,
     pending_snapshot: Option<Vec<String>>,
     pending_confirm: bool,
+    empty_streak: u32,
     history: VecDeque<ChatMessage>,
     next_id: u64,
 }
@@ -566,11 +675,17 @@ impl ChatTracker {
         if detected_lines.is_empty() {
             self.pending_snapshot = None;
             self.pending_confirm = false;
+            self.empty_streak = self.empty_streak.saturating_add(1);
+            if self.initialized && self.empty_streak >= 2 {
+                self.baseline_lines.clear();
+            }
             return ChatUpdate {
                 messages: self.history.iter().cloned().collect(),
                 new_count: 0,
             };
         }
+
+        self.empty_streak = 0;
 
         let is_stable = self
             .pending_snapshot
@@ -635,6 +750,7 @@ impl ChatTracker {
         self.baseline_lines.clear();
         self.pending_snapshot = None;
         self.pending_confirm = false;
+        self.empty_streak = 0;
         self.history.clear();
     }
 
@@ -930,5 +1046,65 @@ mod tests {
         assert!(chat.is_pending());
         chat.update(vec!["玩家A: hello".to_string()]);
         assert!(!chat.is_pending());
+    }
+
+    #[test]
+    fn parse_chat_lines_by_slots_never_merges_adjacent_users_and_joins_inline_pieces() {
+        let slots = vec![
+            ChatLineSlot { y_min: 10, y_max: 21 },
+            ChatLineSlot { y_min: 40, y_max: 51 },
+            ChatLineSlot { y_min: 70, y_max: 81 },
+        ];
+        let scale = 2.0;
+        // Scaled slot centers: 31.0, 91.0, 151.0 (slot height 22px, 36px gap)
+        let blocks = vec![
+            block("玩家A :", 20, 18, 120, 44),
+            block("145眼求组", 130, 19, 250, 43),
+            block("玩家B : 长消息第一行", 20, 78, 300, 104),
+            block("没有角色名的折行", 20, 138, 220, 164),
+        ];
+
+        let parsed = parse_chat_lines_by_slots(&blocks, &slots, scale);
+        assert_eq!(
+            parsed,
+            vec![
+                "玩家A : 145眼求组".to_string(),
+                "玩家B : 长消息第一行".to_string(),
+                "没有角色名的折行".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn group_into_lines_keeps_tightly_stacked_rows_separate() {
+        // Two 24px-tall expanded boxes with centers 19px apart (1.5x of 12px+1px pitch)
+        let blocks = vec![
+            block("玩家A: 1", 10, 10, 140, 34),
+            block("玩家B: 2", 10, 29, 140, 53),
+        ];
+        let lines = parse_chat_lines(&blocks);
+        assert_eq!(lines, vec!["玩家A: 1".to_string(), "玩家B: 2".to_string()]);
+    }
+
+    #[test]
+    fn chat_tracker_clears_stale_baseline_after_empty_frames_without_wiping_history() {
+        let mut chat = ChatTracker::default();
+        let initial = vec!["玩家A: 145眼求组".to_string()];
+        chat.update(initial.clone());
+        let init_u = chat.update(initial.clone());
+        assert_eq!(init_u.new_count, 0);
+        assert_eq!(init_u.messages.len(), 1);
+
+        // 2 empty frames clear stale baseline while keeping UI history visible
+        let e1 = chat.update(Vec::new());
+        assert_eq!(e1.messages.len(), 1);
+        let e2 = chat.update(Vec::new());
+        assert_eq!(e2.messages.len(), 1);
+
+        // When white chat resumes with the same text, it counts as new
+        assert_eq!(chat.update(initial.clone()).new_count, 0);
+        let resumed = chat.update(initial);
+        assert_eq!(resumed.new_count, 1);
+        assert_eq!(resumed.messages.len(), 2);
     }
 }
