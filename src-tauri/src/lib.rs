@@ -50,8 +50,8 @@ impl Default for MonitorControl {
             preview_enabled: false,
             preview_target: PreviewTarget::Megaphone,
             capture_mode: CaptureModePreference::Auto,
-            sound_enabled: false,
-            chat_sound_enabled: false,
+            sound_enabled: true,
+            chat_sound_enabled: true,
         }
     }
 }
@@ -89,10 +89,19 @@ fn encode_preview_jpeg_base64(img: &RgbImage) -> Option<String> {
 }
 
 fn emit_snapshot(app: &AppHandle, state: &Arc<AppState>, snapshot: MonitorState) {
-    if let Ok(mut guard) = state.snapshot.lock() {
-        *guard = snapshot.clone();
+    let changed = if let Ok(mut guard) = state.snapshot.lock() {
+        if *guard == snapshot {
+            false
+        } else {
+            *guard = snapshot.clone();
+            true
+        }
+    } else {
+        true
+    };
+    if changed {
+        let _ = app.emit("monitor-state", snapshot);
     }
-    let _ = app.emit("monitor-state", snapshot);
 }
 
 #[tauri::command]
@@ -521,6 +530,8 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
         let mut chat_tracker = ChatTracker::default();
         let mut wgc_session: Option<WgcSession> = None;
         let mut wgc_failed_for_gen = false;
+        let mut wgc_retry_after: Option<Instant> = None;
+        let mut wgc_restart_count: u32 = 0;
         let mut active_generation: u64 = u64::MAX;
         let mut active_hwnd: Option<isize> = None;
         let mut last_tick_at = Instant::now();
@@ -531,7 +542,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
         let mut last_wgc_seq: Option<u64> = None;
         let mut last_ocr_ms: u64 = 0;
         let mut chat_tick_counter: u64 = 0;
-        let mut idle_emitted: Option<(bool, bool)> = None;
+        let mut preview_cache: Option<(PreviewTarget, RoiConfig, u64, String)> = None;
 
         loop {
             let tick_start = Instant::now();
@@ -569,6 +580,8 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     chat_tracker.clear();
                 }
                 wgc_failed_for_gen = false;
+                wgc_retry_after = None;
+                wgc_restart_count = 0;
                 active_generation = generation;
                 active_hwnd = target_hwnd;
                 ema_fps = 0.0;
@@ -577,7 +590,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 last_wgc_seq = None;
                 last_ocr_ms = 0;
                 chat_tick_counter = 0;
-                idle_emitted = None;
+                preview_cache = None;
             }
 
             mega_cache.sync_cfg(roi);
@@ -599,7 +612,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
             };
 
             if let Some(err) = &engine_error {
-                idle_emitted = None;
+                preview_cache = None;
                 snap.status = MonitorStatus::Error;
                 snap.last_error = Some(err.clone());
                 if let Some(hwnd) = target_hwnd {
@@ -617,16 +630,12 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 chat_cache.reset();
                 last_wgc_seq = None;
                 last_ocr_ms = 0;
+                preview_cache = None;
                 snap.status = MonitorStatus::Unbound;
-                let idle_key = (snap.engine_ready, snap.alarm_ringing);
-                if idle_emitted != Some(idle_key) {
-                    emit_snapshot(&app, &state, snap);
-                    idle_emitted = Some(idle_key);
-                }
+                emit_snapshot(&app, &state, snap);
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             };
-            idle_emitted = None;
 
             let Some(win_info) = query_window_info(hwnd) else {
                 if let Some(old) = wgc_session.take() {
@@ -637,6 +646,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 mega_cache.reset();
                 chat_cache.reset();
                 last_wgc_seq = None;
+                preview_cache = None;
                 snap.status = MonitorStatus::WindowClosed;
                 snap.last_error = Some("目标窗口已关闭".to_string());
                 emit_snapshot(&app, &state, snap);
@@ -645,11 +655,16 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
             };
 
             if win_info.is_minimized || win_info.client_width == 0 || win_info.client_height == 0 {
+                if let Some(old) = wgc_session.take() {
+                    old.stop();
+                }
+                wgc_retry_after = None;
                 tracker.clear();
                 chat_tracker.clear();
                 mega_cache.reset();
                 chat_cache.reset();
                 last_wgc_seq = None;
+                preview_cache = None;
                 snap.status = MonitorStatus::Minimized;
                 snap.window = Some(win_info);
                 emit_snapshot(&app, &state, snap);
@@ -661,17 +676,32 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
 
             // Manage WGC session lifecycle when capture_mode is Auto
             if capture_mode == CaptureModePreference::Auto {
-                let needs_restart = wgc_session
-                    .as_ref()
-                    .is_some_and(|s| s.is_finished() && !s.has_received_frame());
-                if needs_restart {
+                let dead_session = wgc_session.as_ref().is_some_and(|s| {
+                    s.is_finished()
+                        || (!s.has_received_frame()
+                            && s.elapsed_since_start() >= Duration::from_secs(10))
+                });
+                if dead_session {
+                    let had_frame = wgc_session
+                        .as_ref()
+                        .is_some_and(|s| s.has_received_frame());
                     if let Some(old) = wgc_session.take() {
                         old.stop();
                     }
-                    wgc_failed_for_gen = true;
+                    last_wgc_seq = None;
+                    if had_frame && wgc_restart_count < 5 {
+                        wgc_restart_count += 1;
+                        wgc_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                    } else {
+                        wgc_failed_for_gen = true;
+                    }
                 }
 
-                if wgc_session.is_none() && !wgc_failed_for_gen {
+                if wgc_session.is_none()
+                    && !wgc_failed_for_gen
+                    && wgc_retry_after.is_none_or(|t| Instant::now() >= t)
+                {
+                    wgc_retry_after = None;
                     match WgcSession::start(hwnd) {
                         Ok(session) => {
                             wgc_session = Some(session);
@@ -683,6 +713,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 }
             } else if let Some(old) = wgc_session.take() {
                 old.stop();
+                last_wgc_seq = None;
             }
 
             let captured: Result<(Arc<RgbImage>, &'static str, Option<u64>), String> =
@@ -714,6 +745,29 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     let is_same_wgc_frame = frame_seq.is_some() && frame_seq == last_wgc_seq;
                     chat_tick_counter = chat_tick_counter.wrapping_add(1);
 
+                    if !preview_enabled {
+                        preview_cache = None;
+                    }
+                    let active_preview_roi = match preview_target {
+                        PreviewTarget::Megaphone => roi,
+                        PreviewTarget::Chat => chat_roi,
+                    };
+                    let cached_preview_b64 = if preview_enabled && is_same_wgc_frame {
+                        preview_cache.as_ref().and_then(|(t, r, seq, b64)| {
+                            if *t == preview_target
+                                && *r == active_preview_roi
+                                && frame_seq == Some(*seq)
+                            {
+                                Some(b64.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let need_fresh_preview = preview_enabled && cached_preview_b64.is_none();
+
                     let (mega_roi_img, run_mega) = mega_cache.prepare(
                         client_img.as_ref(),
                         &roi,
@@ -721,7 +775,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                         tracker.is_pending(),
                         true,
                         is_same_wgc_frame,
-                        preview_enabled && preview_target == PreviewTarget::Megaphone,
+                        need_fresh_preview && preview_target == PreviewTarget::Megaphone,
                     );
 
                     let chat_slot = chat_tick_counter % 2 == 1
@@ -734,16 +788,25 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                         chat_tracker.is_pending(),
                         chat_slot,
                         is_same_wgc_frame,
-                        preview_enabled && preview_target == PreviewTarget::Chat,
+                        need_fresh_preview && preview_target == PreviewTarget::Chat,
                     );
 
                     if preview_enabled {
-                        let preview_img = match preview_target {
-                            PreviewTarget::Megaphone => mega_roi_img.as_ref(),
-                            PreviewTarget::Chat => chat_roi_img.as_ref(),
-                        };
-                        snap.preview_jpeg_base64 =
-                            preview_img.and_then(encode_preview_jpeg_base64);
+                        if let Some(b64) = cached_preview_b64 {
+                            snap.preview_jpeg_base64 = Some(b64);
+                        } else {
+                            let preview_img = match preview_target {
+                                PreviewTarget::Megaphone => mega_roi_img.as_ref(),
+                                PreviewTarget::Chat => chat_roi_img.as_ref(),
+                            };
+                            if let Some(b64) = preview_img.and_then(encode_preview_jpeg_base64) {
+                                if let Some(seq) = frame_seq {
+                                    preview_cache =
+                                        Some((preview_target, active_preview_roi, seq, b64.clone()));
+                                }
+                                snap.preview_jpeg_base64 = Some(b64);
+                            }
+                        }
                     }
 
                     let ocr_start = Instant::now();
@@ -817,7 +880,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
 
                     snap.status = MonitorStatus::Monitoring;
                     snap.capture_backend = backend_name.to_string();
-                    snap.fps = ema_fps;
+                    snap.fps = (ema_fps * 10.0).round() / 10.0;
                     snap.ocr_ms = last_ocr_ms;
                     snap.alarm_ringing = state.alarm.is_ringing();
                     snap.alarm_kind = state.alarm.active_kind().map(|k| k.as_str().to_string());
@@ -828,6 +891,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     mega_cache.reset();
                     chat_cache.reset();
                     last_wgc_seq = None;
+                    preview_cache = None;
                     snap.status = MonitorStatus::Error;
                     snap.last_error = Some(err);
                 }

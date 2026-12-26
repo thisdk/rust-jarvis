@@ -1,10 +1,8 @@
-use std::f32::consts::TAU;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const SAMPLE_RATE: u32 = 44_100;
-const MEGAPHONE_CYCLE_SAMPLES: usize = 44_100; // 1.0s loopable cycle: "嘀-嘀-嘀"
-const CHAT_CHIME_SAMPLES: usize = 88_200; // 2.0s one-shot chime: "叮—咚 ... 叮—咚"
+const MEGAPHONE_WAV_BYTES: &[u8] = include_bytes!("../sounds/megaphone_firework.wav");
+const CHAT_WAV_BYTES: &[u8] = include_bytes!("../sounds/chat_message.wav");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlarmKind {
@@ -21,99 +19,27 @@ impl AlarmKind {
     }
 }
 
-fn build_pcm_wav_words(sample_count: usize, sample_at: impl Fn(usize) -> i16) -> Vec<u16> {
-    let data_bytes = (sample_count * 2) as u32;
-    let riff_chunk_size = 36 + data_bytes;
-
-    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&riff_chunk_size.to_le_bytes());
-    bytes.extend_from_slice(b"WAVE");
-    bytes.extend_from_slice(b"fmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    bytes.extend_from_slice(&1u16.to_le_bytes()); // Mono
-    bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    bytes.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    bytes.extend_from_slice(&2u16.to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data_bytes.to_le_bytes());
-
-    for idx in 0..sample_count {
-        bytes.extend_from_slice(&sample_at(idx).to_le_bytes());
-    }
-
-    bytes
+/// Packs a standard PCM WAV byte slice into 2-byte-aligned `u16` words (padding an odd trailing
+/// byte with 0) for Win32 `PlaySoundW(..., SND_MEMORY | SND_ASYNC)`.
+pub fn wav_bytes_to_aligned_words(bytes: &[u8]) -> Vec<u16> {
+    let mut words: Vec<u16> = bytes
         .chunks_exact(2)
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect()
-}
-
-/// Synthesizes a 1-second 16-bit mono PCM WAV ("嘀嘀嘀" triple beep) packed as `u16` words
-/// so it is 2-byte aligned for Win32 `PlaySoundW(..., SND_MEMORY | SND_ASYNC | SND_LOOP)`.
-pub fn build_di_di_di_wav_words() -> Vec<u16> {
-    let pulses: [(usize, usize); 3] = [(0, 4_410), (7_056, 11_466), (14_112, 18_522)];
-    let fade_samples = 352.0f32;
-
-    build_pcm_wav_words(MEGAPHONE_CYCLE_SAMPLES, |idx| {
-        let mut env = 0.0f32;
-        for &(start, end) in &pulses {
-            if idx >= start && idx < end {
-                let pos = (idx - start) as f32;
-                let rem = (end - 1 - idx) as f32;
-                env = (pos / fade_samples).min(1.0).min((rem / fade_samples).min(1.0));
-                break;
-            }
-        }
-        if env <= 0.0 {
-            return 0;
-        }
-        let t = idx as f32 / SAMPLE_RATE as f32;
-        let wave = (TAU * 1046.5 * t).sin() + 0.25 * (TAU * 2093.0 * t).sin();
-        (wave * 0.36 * env * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16
-    })
-}
-
-/// Synthesizes a 2-second soft two-tone chime ("叮—咚 ... 叮—咚") for new chat messages.
-pub fn build_chat_chime_wav_words() -> Vec<u16> {
-    // (start_sec, duration_sec, freq_hz)
-    let notes: [(f32, f32, f32); 4] = [
-        (0.00, 0.34, 587.33), // D5
-        (0.24, 0.56, 880.00), // A5
-        (1.00, 0.34, 587.33), // D5
-        (1.24, 0.60, 880.00), // A5
-    ];
-
-    build_pcm_wav_words(CHAT_CHIME_SAMPLES, |idx| {
-        let t = idx as f32 / SAMPLE_RATE as f32;
-        let mut acc = 0.0f32;
-        for &(start, dur, freq) in &notes {
-            if t >= start && t < start + dur {
-                let local = t - start;
-                let attack = (local / 0.008).min(1.0);
-                let tail = ((start + dur - t) / 0.03).min(1.0);
-                let decay = (-local * 5.2).exp();
-                let tone = (TAU * freq * local).sin() + 0.18 * (TAU * freq * 2.0 * local).sin();
-                acc += tone * attack * tail * decay * 0.28;
-            }
-        }
-        if acc.abs() < 1e-5 {
-            0
-        } else {
-            (acc * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16
-        }
-    })
+        .collect();
+    if bytes.len() % 2 == 1 {
+        words.push(u16::from_le_bytes([bytes[bytes.len() - 1], 0]));
+    }
+    words
 }
 
 fn megaphone_wav_words() -> &'static Vec<u16> {
     static WAV_DATA: OnceLock<Vec<u16>> = OnceLock::new();
-    WAV_DATA.get_or_init(build_di_di_di_wav_words)
+    WAV_DATA.get_or_init(|| wav_bytes_to_aligned_words(MEGAPHONE_WAV_BYTES))
 }
 
 fn chat_chime_wav_words() -> &'static Vec<u16> {
     static WAV_DATA: OnceLock<Vec<u16>> = OnceLock::new();
-    WAV_DATA.get_or_init(build_chat_chime_wav_words)
+    WAV_DATA.get_or_init(|| wav_bytes_to_aligned_words(CHAT_WAV_BYTES))
 }
 
 #[derive(Debug, Default)]
@@ -147,7 +73,8 @@ impl AlarmController {
     }
 
     pub fn trigger_chat_2s(&self) {
-        self.start_alarm(AlarmKind::Chat, Duration::from_secs(2), false);
+        // chat_message.wav is ~1.94s; keep 2.3s window so audio device startup never clips the tail.
+        self.start_alarm(AlarmKind::Chat, Duration::from_millis(2300), false);
     }
 
     fn start_alarm(&self, kind: AlarmKind, duration: Duration, looped: bool) {
@@ -263,41 +190,49 @@ fn purge_native_sound() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn wav_header_and_length_are_valid() {
-        let words = build_di_di_di_wav_words();
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(bytes.len(), 44 + MEGAPHONE_CYCLE_SAMPLES * 2);
+    fn assert_valid_pcm_wav(bytes: &[u8], expected_sr: u32, min_secs: f32, max_secs: f32) {
+        assert!(bytes.len() > 44);
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(&bytes[12..16], b"fmt ");
-        assert_eq!(
-            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
-            SAMPLE_RATE
-        );
+        let fmt_size = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let audio_format = u16::from_le_bytes(bytes[20..22].try_into().unwrap());
+        let channels = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
+        let sample_rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let bits_per_sample = u16::from_le_bytes(bytes[34..36].try_into().unwrap());
+        assert_eq!(fmt_size, 16);
+        assert_eq!(audio_format, 1); // PCM
+        assert_eq!(channels, 1); // Mono
+        assert_eq!(sample_rate, expected_sr);
+        assert_eq!(bits_per_sample, 16);
         assert_eq!(&bytes[36..40], b"data");
 
-        // Sample inside first beep (~50ms -> sample 2205) should be non-zero.
-        let beep_sample = i16::from_le_bytes([bytes[44 + 2205 * 2], bytes[44 + 2205 * 2 + 1]]);
-        assert_ne!(beep_sample, 0);
+        let data_bytes = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 44 + data_bytes);
+        let dur = (data_bytes as f32 / 2.0) / sample_rate as f32;
+        assert!(
+            (min_secs..=max_secs).contains(&dur),
+            "unexpected wav duration: {dur:.3}s"
+        );
 
-        // Sample inside trailing silence (~700ms -> sample 30870) should be zero.
-        let silent_sample = i16::from_le_bytes([bytes[44 + 30870 * 2], bytes[44 + 30870 * 2 + 1]]);
-        assert_eq!(silent_sample, 0);
+        let has_signal = bytes[44..]
+            .chunks_exact(2)
+            .any(|pair| i16::from_le_bytes([pair[0], pair[1]]).abs() > 500);
+        assert!(has_signal, "embedded wav appears silent");
+
+        let words = wav_bytes_to_aligned_words(bytes);
+        assert_eq!(words.len() * 2, bytes.len());
+        assert_eq!(words[0], u16::from_le_bytes([b'R', b'I']));
     }
 
     #[test]
-    fn chat_chime_wav_and_priority_are_valid() {
-        let words = build_chat_chime_wav_words();
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(bytes.len(), 44 + CHAT_CHIME_SAMPLES * 2);
-        assert_eq!(&bytes[0..4], b"RIFF");
-        assert_eq!(&bytes[8..12], b"WAVE");
+    fn embedded_megaphone_wav_is_valid_pcm() {
+        assert_valid_pcm_wav(MEGAPHONE_WAV_BYTES, 16_000, 4.0, 5.0);
+    }
 
-        let chime_sample = i16::from_le_bytes([bytes[44 + 2205 * 2], bytes[44 + 2205 * 2 + 1]]);
-        assert_ne!(chime_sample, 0);
-        let tail_silence = i16::from_le_bytes([bytes[44 + 86000 * 2], bytes[44 + 86000 * 2 + 1]]);
-        assert_eq!(tail_silence, 0);
+    #[test]
+    fn embedded_chat_wav_and_priority_are_valid() {
+        assert_valid_pcm_wav(CHAT_WAV_BYTES, 16_000, 1.5, 2.5);
 
         let controller = AlarmController::new();
         controller.trigger_megaphone_20s();

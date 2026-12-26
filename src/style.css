@@ -296,20 +296,20 @@ body {
   border-radius: 10px;
   border: 1px solid var(--border);
   background: linear-gradient(180deg, #141b27 0%, #111722 100%);
-  padding: 8px 10px;
+  padding: 7px 10px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .megaphone-panel {
-  min-height: 110px;
+  min-height: 74px;
   flex: 0 0 auto;
 }
 
 .chat-panel {
   flex: 1 1 auto;
-  min-height: 178px;
+  min-height: 98px;
 }
 
 .panel-header {
@@ -329,7 +329,7 @@ body {
 
 .megaphone-body {
   flex: 1;
-  min-height: 62px;
+  min-height: 30px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -347,7 +347,7 @@ body {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
 }
 
 .chat-list {
@@ -428,6 +428,20 @@ body {
   background: rgba(90, 169, 255, 0.16);
 }
 
+.chat-row.copied {
+  border-color: rgba(56, 201, 122, 0.75);
+  background: rgba(56, 201, 122, 0.14);
+}
+
+.chat-row.copied::after {
+  content: "已复制";
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--green);
+}
+
 .megaphone-head {
   display: flex;
   align-items: center;
@@ -469,9 +483,9 @@ body {
 }
 
 .megaphone-content {
-  font-size: 19px;
+  font-size: 15px;
   font-weight: 600;
-  line-height: 1.45;
+  line-height: 1.35;
   color: #ffffff;
   word-break: break-word;
   user-select: text;

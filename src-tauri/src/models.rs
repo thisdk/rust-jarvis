@@ -116,7 +116,7 @@ pub enum MonitorStatus {
 }
 
 /// Full UI snapshot emitted from Rust to the H5 frontend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorState {
     pub status: MonitorStatus,
@@ -157,8 +157,8 @@ impl Default for MonitorState {
             preview_enabled: false,
             preview_jpeg_base64: None,
             preview_target: PreviewTarget::Megaphone,
-            sound_enabled: false,
-            chat_sound_enabled: false,
+            sound_enabled: true,
+            chat_sound_enabled: true,
             alarm_ringing: false,
             alarm_kind: None,
             chat_messages: Vec::new(),

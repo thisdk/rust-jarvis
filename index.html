@@ -90,8 +90,8 @@
         <section class="panel-card megaphone-panel">
           <div class="panel-header">
             <span class="panel-title">地图喇叭</span>
-            <label class="sound-toggle" title="检测到新喇叭后连续“嘀嘀嘀”提示 20 秒">
-              <input id="sound-toggle" type="checkbox" />
+            <label class="sound-toggle" title="检测到新喇叭后循环播放烟花语音提示 20 秒">
+              <input id="sound-toggle" type="checkbox" checked />
               <span>提示音 20s</span>
             </label>
           </div>
@@ -112,9 +112,9 @@
 
         <section class="panel-card chat-panel">
           <div class="panel-header">
-            <span class="panel-title">聊天频道 · 最新 5 条</span>
-            <label class="sound-toggle" title="聊天区新增一条消息时播放 2 秒“叮咚”提示音">
-              <input id="chat-sound-toggle" type="checkbox" />
+            <span class="panel-title">聊天频道 · 最新 2 条</span>
+            <label class="sound-toggle" title="聊天区新增一条消息时播放语音提示">
+              <input id="chat-sound-toggle" type="checkbox" checked />
               <span>提示音 2s</span>
             </label>
           </div>
@@ -160,19 +160,19 @@
         <div class="roi-grid">
           <label class="roi-field">
             <span>X <strong id="roi-x-val">14%</strong></span>
-            <input id="roi-x" type="range" min="0" max="85" step="1" value="14" />
+            <input id="roi-x" type="range" min="0" max="90" step="0.1" value="14" />
           </label>
           <label class="roi-field">
             <span>Y <strong id="roi-y-val">18%</strong></span>
-            <input id="roi-y" type="range" min="0" max="90" step="1" value="18" />
+            <input id="roi-y" type="range" min="0" max="90" step="0.1" value="18" />
           </label>
           <label class="roi-field">
             <span>W <strong id="roi-w-val">72%</strong></span>
-            <input id="roi-w" type="range" min="10" max="100" step="1" value="72" />
+            <input id="roi-w" type="range" min="10" max="100" step="0.1" value="72" />
           </label>
           <label class="roi-field">
             <span>H <strong id="roi-h-val">22%</strong></span>
-            <input id="roi-h" type="range" min="5" max="60" step="1" value="22" />
+            <input id="roi-h" type="range" min="5" max="60" step="0.1" value="22" />
           </label>
         </div>
 

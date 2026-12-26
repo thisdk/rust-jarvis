@@ -21,7 +21,8 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
-use crate::win32::window::get_client_offset_in_frame;
+use crate::win32::resolve_client_crop_in_frame;
+use crate::win32::window::get_client_frame_geometry;
 
 struct WindowDcGuard(HWND, HDC);
 impl Drop for WindowDcGuard {
@@ -202,12 +203,8 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         }
 
         let rgba = fb.as_nopadding_buffer(&mut self.scratch);
-        let (cx, cy, cw, ch) = match get_client_offset_in_frame(self.hwnd) {
-            Some((ox, oy, cw, ch)) if ox < fw && oy < fh && cw > 0 && ch > 0 => {
-                (ox, oy, cw.min(fw - ox), ch.min(fh - oy))
-            }
-            _ => (0, 0, fw, fh),
-        };
+        let (cx, cy, cw, ch) =
+            resolve_client_crop_in_frame(get_client_frame_geometry(self.hwnd), fw, fh);
 
         let mut rgb = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
         let frame_stride = (fw as usize) * 4;

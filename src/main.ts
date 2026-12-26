@@ -189,16 +189,21 @@ function renderParams(state: MonitorState): void {
   unbindBtn.classList.toggle("hidden", !win);
 }
 
-function syncRoiControls(roi: RoiConfig): void {
-  const x = Math.round(roi.xRatio * 100);
-  const y = Math.round(roi.yRatio * 100);
-  const w = Math.round(roi.wRatio * 100);
-  const h = Math.round(roi.hRatio * 100);
+function formatPct(ratio: number): string {
+  const pct = Math.round(ratio * 1000) / 10;
+  return Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
+}
 
-  if (document.activeElement !== roiXInput) roiXInput.value = String(x);
-  if (document.activeElement !== roiYInput) roiYInput.value = String(y);
-  if (document.activeElement !== roiWInput) roiWInput.value = String(w);
-  if (document.activeElement !== roiHInput) roiHInput.value = String(h);
+function syncRoiControls(roi: RoiConfig): void {
+  const x = formatPct(roi.xRatio);
+  const y = formatPct(roi.yRatio);
+  const w = formatPct(roi.wRatio);
+  const h = formatPct(roi.hRatio);
+
+  if (document.activeElement !== roiXInput) roiXInput.value = x;
+  if (document.activeElement !== roiYInput) roiYInput.value = y;
+  if (document.activeElement !== roiWInput) roiWInput.value = w;
+  if (document.activeElement !== roiHInput) roiHInput.value = h;
 
   roiXVal.textContent = `${x}%`;
   roiYVal.textContent = `${y}%`;
@@ -214,12 +219,12 @@ function renderChat(state: MonitorState): void {
   }
   lastRenderedChatKey = key;
 
-  chatListEl.innerHTML = "";
+  chatListEl.replaceChildren();
   if (msgs.length === 0) {
     lastSeenChatId = 0;
     const empty = document.createElement("div");
     empty.className = "chat-empty";
-    empty.textContent = state.window ? "等待聊天消息识别…" : "绑定窗口后显示最新 5 条聊天记录";
+    empty.textContent = state.window ? "等待聊天消息识别…" : "绑定窗口后显示最新 2 条聊天记录";
     chatListEl.appendChild(empty);
     return;
   }
@@ -249,9 +254,22 @@ function renderChat(state: MonitorState): void {
       row.appendChild(sysEl);
     }
 
+    let copyResetTimer: number | null = null;
     row.title = `${msg.text}（点击复制）`;
     row.addEventListener("click", () => {
-      navigator.clipboard.writeText(msg.text).catch(console.error);
+      navigator.clipboard
+        .writeText(msg.text)
+        .then(() => {
+          row.classList.add("copied");
+          if (copyResetTimer !== null) {
+            window.clearTimeout(copyResetTimer);
+          }
+          copyResetTimer = window.setTimeout(() => {
+            row.classList.remove("copied");
+            copyResetTimer = null;
+          }, 1000);
+        })
+        .catch(console.error);
     });
     chatListEl.appendChild(row);
     if (msg.id > maxId) {
@@ -290,18 +308,26 @@ function applyState(state: MonitorState): void {
   renderParams(state);
   soundToggle.checked = state.soundEnabled;
   chatSoundToggle.checked = state.chatSoundEnabled;
-  stopAlarmBtn.textContent = state.alarmKind === "chat" ? "停止叮咚" : "停止响铃";
+  stopAlarmBtn.textContent = state.alarmKind === "chat" ? "停止播报" : "停止响铃";
   stopAlarmBtn.classList.toggle("hidden", !state.alarmRinging);
   renderDebug(state);
 }
 
+function setWindowListMessage(text: string): void {
+  const msgEl = document.createElement("div");
+  msgEl.className = "window-item-meta";
+  msgEl.style.padding = "6px";
+  msgEl.textContent = text;
+  windowListEl.replaceChildren(msgEl);
+}
+
 async function refreshWindowList(): Promise<void> {
-  windowListEl.innerHTML = '<div class="window-item-meta" style="padding:6px;">加载窗口列表中…</div>';
+  setWindowListMessage("加载窗口列表中…");
   try {
     const windows = await invoke<WindowInfo[]>("list_windows");
-    windowListEl.innerHTML = "";
+    windowListEl.replaceChildren();
     if (windows.length === 0) {
-      windowListEl.innerHTML = '<div class="window-item-meta" style="padding:6px;">未发现可用窗口</div>';
+      setWindowListMessage("未发现可用窗口");
       return;
     }
     for (const w of windows) {
@@ -325,7 +351,7 @@ async function refreshWindowList(): Promise<void> {
       windowListEl.appendChild(item);
     }
   } catch (err) {
-    windowListEl.innerHTML = `<div class="window-item-meta" style="padding:6px;">读取失败: ${String(err)}</div>`;
+    setWindowListMessage(`读取失败: ${String(err)}`);
   }
 }
 
@@ -336,10 +362,10 @@ function scheduleRoiPush(): void {
     wRatio: Number(roiWInput.value) / 100,
     hRatio: Number(roiHInput.value) / 100,
   };
-  roiXVal.textContent = `${roiXInput.value}%`;
-  roiYVal.textContent = `${roiYInput.value}%`;
-  roiWVal.textContent = `${roiWInput.value}%`;
-  roiHVal.textContent = `${roiHInput.value}%`;
+  roiXVal.textContent = `${formatPct(roi.xRatio)}%`;
+  roiYVal.textContent = `${formatPct(roi.yRatio)}%`;
+  roiWVal.textContent = `${formatPct(roi.wRatio)}%`;
+  roiHVal.textContent = `${formatPct(roi.hRatio)}%`;
 
   if (roiPushTimer !== null) {
     window.clearTimeout(roiPushTimer);
@@ -428,7 +454,7 @@ debugToggleBtn.addEventListener("click", async () => {
     const factor = await win.scaleFactor();
     const phys = await win.innerSize();
     const logicalW = Math.max(380, Math.round(phys.width / factor));
-    const targetH = debugExpanded ? 660 : 460;
+    const targetH = debugExpanded ? 570 : 340;
     await win.setSize(new LogicalSize(logicalW, targetH));
   } catch {
     // Ignore resize failure outside Tauri runtime

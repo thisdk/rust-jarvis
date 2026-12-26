@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::models::{PickerHoverInfo, WindowInfo};
+use crate::win32::ClientFrameGeometry;
 
 struct HandleGuard(HANDLE);
 
@@ -127,9 +128,9 @@ pub fn query_window_info(hwnd_raw: isize) -> Option<WindowInfo> {
     })
 }
 
-/// Computes `(offset_x, offset_y, client_width, client_height)` of the client area
-/// relative to the DWM window frame captured by Windows Graphics Capture.
-pub fn get_client_offset_in_frame(hwnd_raw: isize) -> Option<(u32, u32, u32, u32)> {
+/// Computes the client area offset and dimensions relative to the DWM window frame
+/// captured by Windows Graphics Capture.
+pub fn get_client_frame_geometry(hwnd_raw: isize) -> Option<ClientFrameGeometry> {
     if hwnd_raw == 0 {
         return None;
     }
@@ -163,12 +164,39 @@ pub fn get_client_offset_in_frame(hwnd_raw: isize) -> Option<(u32, u32, u32, u32
         return None;
     }
 
+    let mut client_end = POINT {
+        x: client_rect.right,
+        y: client_rect.bottom,
+    };
+    let (client_width, client_height) =
+        if unsafe { ClientToScreen(hwnd, &mut client_end) }.as_bool()
+            && client_end.x > client_origin.x
+            && client_end.y > client_origin.y
+        {
+            (
+                (client_end.x - client_origin.x) as u32,
+                (client_end.y - client_origin.y) as u32,
+            )
+        } else {
+            (
+                (client_rect.right - client_rect.left).max(0) as u32,
+                (client_rect.bottom - client_rect.top).max(0) as u32,
+            )
+        };
+
+    let frame_width = (frame_rect.right - frame_rect.left).max(0) as u32;
+    let frame_height = (frame_rect.bottom - frame_rect.top).max(0) as u32;
     let offset_x = (client_origin.x - frame_rect.left).max(0) as u32;
     let offset_y = (client_origin.y - frame_rect.top).max(0) as u32;
-    let client_w = (client_rect.right - client_rect.left).max(0) as u32;
-    let client_h = (client_rect.bottom - client_rect.top).max(0) as u32;
 
-    Some((offset_x, offset_y, client_w, client_h))
+    Some(ClientFrameGeometry {
+        frame_width,
+        frame_height,
+        offset_x,
+        offset_y,
+        client_width,
+        client_height,
+    })
 }
 
 struct EnumWindowsState {
