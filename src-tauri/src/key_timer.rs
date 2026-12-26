@@ -1,16 +1,17 @@
-//! 计时按键纯状态机调度引擎：负责间隔倒计时、启停、首次触发错峰、持续按住与防卡键释放。
+//! 计时按键纯状态机调度引擎：负责间隔倒计时、启停、首次触发错峰、持续按住、防卡键释放与全局热键匹配。
 //!
 //! 关键安全机制：
 //! - 间隔/持续数值设置安全上限并用 `checked_add` 防止极值溢出导致线程池 panic；
 //! - 前台模式从非前台切回游戏时提供 `300ms` 稳定缓冲期并避开物理 `Alt`/`Ctrl`/`Shift`/`Win`，
 //!   避免 `Alt+Tab` 切窗瞬间误触成 `Alt+F4` 或 `Alt+Space`；
-//! - 按物理键帽 / 逻辑 VK 维护抬起引用计数，避免同一按键的多条规则互相提前释放 `KeyUp`。
+//! - 按物理键帽 / 逻辑 VK 维护抬起引用计数，避免同一按键的多条规则互相提前释放 `KeyUp`；
+//! - 支持记录刚注入的前台 `vk_code`，防止热键与规则同键时误将自身触发的按键识别为停机热键。
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::models::{
-    KeySendMode, KeyTimerPhase, KeyTimerRowStatus, KeyTimerRule, KeyTimerState,
+    KeySendMode, KeyTimerHotkey, KeyTimerPhase, KeyTimerRowStatus, KeyTimerRule, KeyTimerState,
 };
 
 const DEFAULT_TAP_MS: u64 = 50;
@@ -23,6 +24,7 @@ const MAX_DURATION_MS: u64 = 3_600_000;
 const STAGGER_GAP_MS: u64 = 90;
 const BG_HOLD_REPEAT_MS: u64 = 100;
 const FOREGROUND_SETTLE_MS: u64 = 300;
+const SELF_INJECT_GUARD_MS: u64 = 150;
 
 /// 抽象键盘注入接口，便于在非 Windows 环境进行纯状态机单元测试。
 pub trait KeySender {
@@ -133,6 +135,37 @@ fn modifier_group(vk: u16) -> Option<u16> {
     }
 }
 
+fn normalize_hotkey(raw: Option<KeyTimerHotkey>) -> Option<KeyTimerHotkey> {
+    let mut hk = raw?;
+    if hk.vk_code == 0 {
+        return None;
+    }
+    hk.label = hk.label.trim().to_string();
+    // 若主键本身是修饰键（例如只按 RCtrl），避免把自身归入多余额外修饰约束
+    match modifier_group(hk.vk_code) {
+        Some(0x11) => hk.ctrl = false,
+        Some(0x12) => hk.alt = false,
+        Some(0x10) => hk.shift = false,
+        _ => {}
+    }
+    Some(hk)
+}
+
+/// 纯热键匹配逻辑：校验主键与 `Ctrl` / `Alt` / `Shift` 修饰键状态是否精确一致。
+pub fn is_hotkey_pressed(hk: &KeyTimerHotkey, is_vk_down: impl Fn(u16) -> bool) -> bool {
+    if hk.vk_code == 0 || !is_vk_down(hk.vk_code) {
+        return false;
+    }
+    let own_group = modifier_group(hk.vk_code);
+    let check_mod = |required: bool, mod_vk: u16| -> bool {
+        if own_group == Some(mod_vk) {
+            return true;
+        }
+        is_vk_down(mod_vk) == required
+    };
+    check_mod(hk.ctrl, 0x11) && check_mod(hk.alt, 0x12) && check_mod(hk.shift, 0x10)
+}
+
 fn is_rule_runnable(rule: &KeyTimerRule) -> bool {
     rule.enabled
         && rule.vk_code != 0
@@ -206,9 +239,11 @@ fn format_countdown(ms: u64) -> String {
 pub struct KeyTimerEngine {
     running: bool,
     send_mode: KeySendMode,
+    hotkey: Option<KeyTimerHotkey>,
     entries: Vec<RuleRuntime>,
     active_hwnd: Option<isize>,
     last_key_down_at: Option<Instant>,
+    last_injected_vk: Option<(u16, Instant)>,
     was_paused: bool,
     foreground_settle_until: Option<Instant>,
     pause_reason: Option<String>,
@@ -216,7 +251,11 @@ pub struct KeyTimerEngine {
 }
 
 impl KeyTimerEngine {
-    pub fn new(send_mode: KeySendMode, rules: Vec<KeyTimerRule>) -> Self {
+    pub fn new(
+        send_mode: KeySendMode,
+        rules: Vec<KeyTimerRule>,
+        hotkey: Option<KeyTimerHotkey>,
+    ) -> Self {
         let normalized = normalize_rules(rules);
         let entries = normalized
             .into_iter()
@@ -237,9 +276,11 @@ impl KeyTimerEngine {
         Self {
             running: false,
             send_mode,
+            hotkey: normalize_hotkey(hotkey),
             entries,
             active_hwnd: None,
             last_key_down_at: None,
+            last_injected_vk: None,
             was_paused: false,
             foreground_settle_until: None,
             pause_reason: None,
@@ -255,13 +296,52 @@ impl KeyTimerEngine {
         self.send_mode
     }
 
+    pub fn hotkey(&self) -> Option<KeyTimerHotkey> {
+        self.hotkey.clone()
+    }
+
     pub fn rules(&self) -> Vec<KeyTimerRule> {
         self.entries.iter().map(|e| e.rule.clone()).collect()
+    }
+
+    /// 判断指定 `vk` 是否正处于本引擎的前台按住状态或在短时间内刚被注入，
+    /// 避免“规则键与全局热键设成同一个按键”时触发自锁自停。
+    pub fn is_vk_recently_injected(&self, vk: u16, now: Instant) -> bool {
+        if vk == 0 {
+            return false;
+        }
+        let target_group = modifier_group(vk);
+        let matches_vk = |candidate: u16| -> bool {
+            candidate == vk || (target_group.is_some() && modifier_group(candidate) == target_group)
+        };
+        let holding_fg = self.entries.iter().any(|e| {
+            e.pressed_mode == Some(KeySendMode::Foreground) && matches_vk(e.rule.vk_code)
+        });
+        if holding_fg {
+            return true;
+        }
+        self.last_injected_vk.is_some_and(|(inj_vk, ts)| {
+            matches_vk(inj_vk)
+                && now.saturating_duration_since(ts) <= Duration::from_millis(SELF_INJECT_GUARD_MS)
+        })
     }
 
     /// 写入非致命状态提示（例如配置文件保存回退警告），保留当前运行数据。
     pub fn set_last_error(&mut self, err: Option<String>) {
         self.last_error = err;
+    }
+
+    pub fn set_hotkey(
+        &mut self,
+        hotkey: Option<KeyTimerHotkey>,
+    ) -> Result<Option<KeyTimerHotkey>, String> {
+        if self.running {
+            return Err("计时按键运行中，请先关闭启动开关再修改热键".to_string());
+        }
+        let normalized = normalize_hotkey(hotkey);
+        self.hotkey = normalized.clone();
+        self.last_error = None;
+        Ok(normalized)
     }
 
     pub fn set_rules(&mut self, rules: Vec<KeyTimerRule>) -> Result<Vec<KeyTimerRule>, String> {
@@ -327,7 +407,7 @@ impl KeyTimerEngine {
     }
 
     pub fn stop(&mut self, sender: &mut dyn KeySender, error: Option<String>) {
-        self.release_all_pressed(sender);
+        self.release_all_pressed(Instant::now(), sender);
         self.running = false;
         self.active_hwnd = None;
         self.last_key_down_at = None;
@@ -345,7 +425,7 @@ impl KeyTimerEngine {
         }
     }
 
-    fn release_all_pressed(&mut self, sender: &mut dyn KeySender) {
+    fn release_all_pressed(&mut self, now: Instant, sender: &mut dyn KeySender) {
         let Some(hwnd) = self.active_hwnd else {
             for entry in &mut self.entries {
                 entry.pressed_mode = None;
@@ -361,8 +441,8 @@ impl KeyTimerEngine {
                 };
                 // 同一 (模式, 逻辑键) 若被多条规则同时按住，仅发送一次 KeyUp，防止重复抬键。
                 let key_id = (mode_tag, logical_vk(mode, entry.rule.vk_code));
-                if released_keys.insert(key_id) {
-                    sender.send_key(
+                if released_keys.insert(key_id)
+                    && sender.send_key(
                         hwnd,
                         mode,
                         entry.rule.vk_code,
@@ -370,7 +450,10 @@ impl KeyTimerEngine {
                         entry.rule.extended,
                         true,
                         false,
-                    );
+                    )
+                    && mode == KeySendMode::Foreground
+                {
+                    self.last_injected_vk = Some((entry.rule.vk_code, now));
                 }
             }
         }
@@ -424,7 +507,7 @@ impl KeyTimerEngine {
                 self.pause_reason = Some(reason.to_string());
                 self.was_paused = true;
                 self.foreground_settle_until = None;
-                self.release_all_pressed(sender);
+                self.release_all_pressed(now, sender);
 
                 for entry in &mut self.entries {
                     let iv_ms = interval_ms(&entry.rule);
@@ -520,10 +603,13 @@ impl KeyTimerEngine {
                                             && other.pressed_mode == Some(mode)
                                             && logical_vk(mode, other.rule.vk_code) == target_vk
                                     });
-                                if !still_held {
-                                    sender.send_key(
+                                if !still_held
+                                    && sender.send_key(
                                         hwnd, mode, vk_code, scan_code, extended, true, false,
-                                    );
+                                    )
+                                    && mode == KeySendMode::Foreground
+                                {
+                                    self.last_injected_vk = Some((vk_code, now));
                                 }
                             }
                             let iv = interval_ms(&self.entries[i].rule);
@@ -604,6 +690,9 @@ impl KeyTimerEngine {
                             false,
                         ) {
                             entry.pressed_mode = Some(self.send_mode);
+                            if self.send_mode == KeySendMode::Foreground {
+                                self.last_injected_vk = Some((entry.rule.vk_code, now));
+                            }
                             self.last_key_down_at = Some(now);
                             let (hold_ms, is_tap) = hold_duration_ms(&entry.rule);
                             entry.phase = RuntimePhase::Holding {
@@ -722,6 +811,7 @@ impl KeyTimerEngine {
         KeyTimerState {
             running: self.running,
             send_mode: self.send_mode,
+            hotkey: self.hotkey.clone(),
             rules,
             statuses,
             active_count,
@@ -780,6 +870,7 @@ mod tests {
         let mut engine = KeyTimerEngine::new(
             KeySendMode::Foreground,
             vec![rule(1, false, 0x70, 5.0, 0.0)],
+            None,
         );
         assert!(engine.start(None).is_err());
         assert!(engine.start(Some(100)).is_err());
@@ -793,10 +884,56 @@ mod tests {
 
         assert!(engine.set_rules(Vec::new()).is_err());
         assert!(engine.set_send_mode(KeySendMode::Background).is_err());
+        assert!(engine.set_hotkey(None).is_err());
 
         let mut sender = MockKeySender::default();
         engine.stop(&mut sender, None);
         assert!(!engine.is_running());
+    }
+
+    #[test]
+    fn hotkey_matching_and_self_injection_guard() {
+        let single_f8 = KeyTimerHotkey {
+            label: "F8".to_string(),
+            vk_code: 0x77,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        assert!(is_hotkey_pressed(&single_f8, |vk| vk == 0x77));
+        assert!(!is_hotkey_pressed(&single_f8, |vk| vk == 0x77 || vk == 0x11));
+
+        let combo_ctrl_f8 = KeyTimerHotkey {
+            label: "Ctrl + F8".to_string(),
+            vk_code: 0x77,
+            ctrl: true,
+            alt: false,
+            shift: false,
+        };
+        assert!(is_hotkey_pressed(&combo_ctrl_f8, |vk| vk == 0x77 || vk == 0x11));
+        assert!(!is_hotkey_pressed(&combo_ctrl_f8, |vk| vk == 0x77));
+        assert!(!is_hotkey_pressed(&combo_ctrl_f8, |vk| vk == 0x77 || vk == 0x11 || vk == 0x12));
+
+        let t0 = Instant::now();
+        let mut sender = MockKeySender::default();
+        let mut engine = KeyTimerEngine::new(
+            KeySendMode::Foreground,
+            vec![rule(1, true, 0x70, 5.0, 0.0)],
+            Some(KeyTimerHotkey {
+                label: "F1".to_string(),
+                vk_code: 0x70,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            }),
+        );
+        engine.start(Some(42)).unwrap();
+        engine.tick(t0, TargetWindowState::Ready(42), &mut sender);
+        assert!(engine.is_vk_recently_injected(0x70, t0));
+        assert!(engine.is_vk_recently_injected(0x70, t0 + Duration::from_millis(40)));
+        engine.tick(t0 + Duration::from_millis(50), TargetWindowState::Ready(42), &mut sender);
+        assert!(engine.is_vk_recently_injected(0x70, t0 + Duration::from_millis(120)));
+        assert!(!engine.is_vk_recently_injected(0x70, t0 + Duration::from_millis(300)));
     }
 
     #[test]
@@ -809,6 +946,7 @@ mod tests {
                 rule(1, true, 0x70, 2.0, 0.0),  // 50ms tap, 2s interval
                 rule(2, true, 0x71, 3.0, 1.5),  // 1.5s hold, 3s interval
             ],
+            None,
         );
         engine.start(Some(42)).unwrap();
 
@@ -859,6 +997,7 @@ mod tests {
         let mut engine = KeyTimerEngine::new(
             KeySendMode::Foreground,
             vec![rule(1, true, 0x70, 5.0, 2.0)],
+            None,
         );
         engine.start(Some(77)).unwrap();
 
@@ -907,7 +1046,7 @@ mod tests {
             rule(2, true, 0x71, f64::INFINITY, f64::NAN),
             rule(3, true, 0x72, -50.0, -1.0),
         ];
-        let mut engine = KeyTimerEngine::new(KeySendMode::Foreground, rules);
+        let mut engine = KeyTimerEngine::new(KeySendMode::Foreground, rules, None);
         let normalized = engine.rules();
         assert_eq!(normalized[0].interval_secs, MAX_INTERVAL_SECS);
         assert_eq!(normalized[0].duration_secs, MAX_DURATION_SECS);
@@ -933,6 +1072,7 @@ mod tests {
         let mut engine = KeyTimerEngine::new(
             KeySendMode::Foreground,
             vec![rule(1, true, 0x73, 5.0, 0.0)], // F4
+            None,
         );
         engine.start(Some(55)).unwrap();
 
@@ -961,6 +1101,7 @@ mod tests {
                 rule(1, true, 0x70, 0.6, 0.0),
                 rule(2, true, 0x70, 5.0, 1.0),
             ],
+            None,
         );
         engine.start(Some(88)).unwrap();
 

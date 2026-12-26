@@ -1,13 +1,19 @@
 /**
- * @fileoverview 计时按键面板控制器：管理规则表格增删改、按键录制、启动锁定灰显及实时倒计时进度条。
+ * @fileoverview 计时按键面板控制器：管理规则表格增删改、按键与全局热键录制、
+ * 启动锁定灰显及实时倒计时进度条。
  *
  * 注意：行内所有事件监听仅捕获稳定主键 `ruleId`，每次事件触发时均通过 `getRule(ruleId)`
  * 从当前最新 `keyTimerState.rules` 读取对象，避免后端快照刷新替换数组引用后产生“旧引用幽灵编辑”。
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import { mapKeyboardEventToKey } from "./keyMap";
-import type { KeySendMode, KeyTimerRule, KeyTimerState } from "./types";
+import { isModifierCode, mapKeyboardEventToKey } from "./keyMap";
+import type {
+  KeySendMode,
+  KeyTimerHotkey,
+  KeyTimerRule,
+  KeyTimerState,
+} from "./types";
 
 const MIN_INTERVAL_SECS = 0.1;
 const MAX_INTERVAL_SECS = 86_400;
@@ -54,6 +60,9 @@ export function createKeyTimerController(
   const ktMasterLabel = document.getElementById(
     "kt-master-label",
   ) as HTMLSpanElement;
+  const ktHotkeyBtn = document.getElementById(
+    "kt-hotkey-btn",
+  ) as HTMLButtonElement;
   const ktNotice = document.getElementById("kt-notice") as HTMLDivElement;
   const ktTbody = document.getElementById("kt-tbody") as HTMLTableSectionElement;
   const ktEmpty = document.getElementById("kt-empty") as HTMLDivElement;
@@ -62,6 +71,7 @@ export function createKeyTimerController(
   let keyTimerState: KeyTimerState = {
     running: false,
     sendMode: "foreground",
+    hotkey: null,
     rules: [],
     statuses: [],
     activeCount: 0,
@@ -69,6 +79,8 @@ export function createKeyTimerController(
     lastError: null,
   };
   let recordingRuleId: number | null = null;
+  let recordingHotkey = false;
+  let hotkeyPreviewText: string | null = null;
   let ktSaveTimer: number | null = null;
   let ktHasDirtyDraft = false;
   let ktLocalError: string | null = null;
@@ -78,6 +90,30 @@ export function createKeyTimerController(
 
   function getRule(ruleId: number): KeyTimerRule | undefined {
     return keyTimerState.rules.find((r) => r.id === ruleId);
+  }
+
+  function syncRecordingGuard(): void {
+    const active =
+      !keyTimerState.running && (recordingRuleId !== null || recordingHotkey);
+    invoke("set_hotkey_recording", { recording: active }).catch(() => {});
+  }
+
+  function formatModifierPreview(e: KeyboardEvent): string {
+    const parts: string[] = [];
+    if (e.ctrlKey) parts.push("Ctrl");
+    if (e.altKey) parts.push("Alt");
+    if (e.shiftKey) parts.push("Shift");
+    return parts.length > 0 ? `${parts.join(" + ")} + …` : "请按热键…";
+  }
+
+  function syncHotkeyButton(): void {
+    const isRec = !keyTimerState.running && recordingHotkey;
+    ktHotkeyBtn.disabled = keyTimerState.running;
+    ktHotkeyBtn.classList.toggle("recording", isRec);
+    ktHotkeyBtn.classList.toggle("unassigned", !isRec && !keyTimerState.hotkey);
+    ktHotkeyBtn.textContent = isRec
+      ? (hotkeyPreviewText ?? "请按热键…")
+      : (keyTimerState.hotkey?.label || "未设置");
   }
 
   function renderKeyTimerNotice(): void {
@@ -106,6 +142,7 @@ export function createKeyTimerController(
     if (document.activeElement !== ktModeSelect) {
       ktModeSelect.value = state.sendMode;
     }
+    syncHotkeyButton();
 
     ktSummary.className = "kt-summary";
     if (state.running) {
@@ -214,7 +251,11 @@ export function createKeyTimerController(
     keyBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       if (keyTimerState.running) return;
+      recordingHotkey = false;
+      hotkeyPreviewText = null;
       recordingRuleId = recordingRuleId === ruleId ? null : ruleId;
+      syncRecordingGuard();
+      syncHotkeyButton();
       syncKeyButtons();
     });
     tdKey.appendChild(keyBtn);
@@ -351,6 +392,7 @@ export function createKeyTimerController(
       if (keyTimerState.running) return;
       if (recordingRuleId === ruleId) {
         recordingRuleId = null;
+        syncRecordingGuard();
       }
       keyTimerState.rules = keyTimerState.rules.filter((r) => r.id !== ruleId);
       ktLocalError = null;
@@ -431,11 +473,29 @@ export function createKeyTimerController(
     }
     if (next.running) {
       recordingRuleId = null;
+      recordingHotkey = false;
+      hotkeyPreviewText = null;
       ktLocalError = null;
+      syncRecordingGuard();
     }
     renderKeyTimerHeaderControls(keyTimerState);
     renderKeyTimerNotice();
     renderKeyTimerTable(keyTimerState);
+  }
+
+  async function saveKeyTimerHotkeyNow(
+    hotkey: KeyTimerHotkey | null,
+  ): Promise<void> {
+    if (keyTimerState.running) return;
+    try {
+      const updated = await invoke<KeyTimerState>("set_key_timer_hotkey", {
+        hotkey,
+      });
+      applyState(updated, !ktHasDirtyDraft);
+    } catch (err) {
+      ktLocalError = String(err);
+      renderKeyTimerNotice();
+    }
   }
 
   async function saveKeyTimerRulesNow(): Promise<void> {
@@ -472,11 +532,26 @@ export function createKeyTimerController(
     keyTimerCollapsed = !keyTimerCollapsed;
     ktPanel.classList.toggle("collapsed", keyTimerCollapsed);
     ktCollapseBtn.setAttribute("aria-expanded", String(!keyTimerCollapsed));
-    if (keyTimerCollapsed && recordingRuleId !== null) {
+    if (keyTimerCollapsed && (recordingRuleId !== null || recordingHotkey)) {
       recordingRuleId = null;
+      recordingHotkey = false;
+      hotkeyPreviewText = null;
+      syncRecordingGuard();
       syncKeyButtons();
+      syncHotkeyButton();
     }
     await options.onLayoutChange();
+  });
+
+  ktHotkeyBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (keyTimerState.running) return;
+    recordingRuleId = null;
+    recordingHotkey = !recordingHotkey;
+    hotkeyPreviewText = null;
+    syncRecordingGuard();
+    syncKeyButtons();
+    syncHotkeyButton();
   });
 
   ktModeSelect.addEventListener("change", async () => {
@@ -533,6 +608,9 @@ export function createKeyTimerController(
     try {
       if (wantRunning) {
         recordingRuleId = null;
+        recordingHotkey = false;
+        hotkeyPreviewText = null;
+        syncRecordingGuard();
         if (ktHasDirtyDraft || ktSaveTimer !== null) {
           await saveKeyTimerRulesNow();
           if (ktLocalError) {
@@ -558,7 +636,68 @@ export function createKeyTimerController(
   window.addEventListener(
     "keydown",
     (e) => {
-      if (recordingRuleId === null || keyTimerState.running) return;
+      if (keyTimerState.running) return;
+
+      // 优先处理全局启停热键录制（支持单键或 Ctrl/Alt/Shift + 主键组合）
+      if (recordingHotkey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+
+        if (e.code === "Escape") {
+          recordingHotkey = false;
+          hotkeyPreviewText = null;
+          syncRecordingGuard();
+          syncHotkeyButton();
+          return;
+        }
+
+        if (e.code === "Backspace") {
+          recordingHotkey = false;
+          hotkeyPreviewText = null;
+          ktLocalError = null;
+          syncRecordingGuard();
+          syncHotkeyButton();
+          saveKeyTimerHotkeyNow(null).catch(console.error);
+          return;
+        }
+
+        if (isModifierCode(e.code)) {
+          hotkeyPreviewText = formatModifierPreview(e);
+          syncHotkeyButton();
+          return;
+        }
+
+        const desc = mapKeyboardEventToKey(e);
+        if (!desc) {
+          ktLocalError = `暂不支持绑定热键: ${e.code}`;
+          renderKeyTimerNotice();
+          return;
+        }
+
+        const parts: string[] = [];
+        if (e.ctrlKey) parts.push("Ctrl");
+        if (e.altKey) parts.push("Alt");
+        if (e.shiftKey) parts.push("Shift");
+        parts.push(desc.keyLabel);
+
+        const nextHotkey: KeyTimerHotkey = {
+          label: parts.join(" + "),
+          vkCode: desc.vkCode,
+          ctrl: e.ctrlKey,
+          alt: e.altKey,
+          shift: e.shiftKey,
+        };
+        recordingHotkey = false;
+        hotkeyPreviewText = null;
+        ktLocalError = null;
+        syncRecordingGuard();
+        syncHotkeyButton();
+        saveKeyTimerHotkeyNow(nextHotkey).catch(console.error);
+        return;
+      }
+
+      if (recordingRuleId === null) return;
       e.preventDefault();
       e.stopPropagation();
       // 忽略长按产生的自动连发事件，避免误触清除或报错提示
@@ -567,12 +706,14 @@ export function createKeyTimerController(
       const targetRule = getRule(recordingRuleId);
       if (!targetRule) {
         recordingRuleId = null;
+        syncRecordingGuard();
         syncKeyButtons();
         return;
       }
 
       if (e.code === "Escape") {
         recordingRuleId = null;
+        syncRecordingGuard();
         syncKeyButtons();
         return;
       }
@@ -584,6 +725,7 @@ export function createKeyTimerController(
         targetRule.extended = false;
         recordingRuleId = null;
         ktLocalError = null;
+        syncRecordingGuard();
         saveKeyTimerRulesNow().catch(console.error);
         return;
       }
@@ -601,17 +743,36 @@ export function createKeyTimerController(
       targetRule.extended = desc.extended;
       recordingRuleId = null;
       ktLocalError = null;
+      syncRecordingGuard();
       saveKeyTimerRulesNow().catch(console.error);
     },
     true,
   );
 
+  window.addEventListener(
+    "keyup",
+    (e) => {
+      if (!recordingHotkey || keyTimerState.running) return;
+      hotkeyPreviewText = formatModifierPreview(e);
+      syncHotkeyButton();
+    },
+    true,
+  );
+
   document.addEventListener("mousedown", (e) => {
-    if (recordingRuleId === null) return;
-    const dom = ktRowRefs.get(recordingRuleId);
-    if (dom && e.target !== dom.keyBtn) {
-      recordingRuleId = null;
-      syncKeyButtons();
+    if (recordingHotkey && e.target !== ktHotkeyBtn) {
+      recordingHotkey = false;
+      hotkeyPreviewText = null;
+      syncRecordingGuard();
+      syncHotkeyButton();
+    }
+    if (recordingRuleId !== null) {
+      const dom = ktRowRefs.get(recordingRuleId);
+      if (dom && e.target !== dom.keyBtn) {
+        recordingRuleId = null;
+        syncRecordingGuard();
+        syncKeyButtons();
+      }
     }
   });
 

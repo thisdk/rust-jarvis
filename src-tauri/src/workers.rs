@@ -6,13 +6,15 @@
 //! - GPU 运行期若连续 3 次推理失败，自动在 `catch_unwind` 保护下回退至 CPU 识别；
 //! - 单次偶发截屏失败保留已有喇叭与聊天历史，避免 UAC 或瞬间遮挡导致界面闪烁清空。
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use image::RgbImage;
 use tauri::{AppHandle, Emitter};
 
-use crate::key_timer::{TargetWindowState, Win32KeySender};
+use crate::diag;
+use crate::key_timer::{is_hotkey_pressed, TargetWindowState, Win32KeySender};
 use crate::models::{
     CaptureModePreference, KeySendMode, KeyTimerState, MonitorState, MonitorStatus, OcrDevice,
     PreviewTarget, RoiConfig,
@@ -26,7 +28,7 @@ use crate::state::{
     emit_snapshot, encode_preview_jpeg_base64, lock_unpoisoned, persist_app_config, AppState,
 };
 use crate::win32::capture::{capture_client_print_window, WgcSession};
-use crate::win32::input::is_window_foreground;
+use crate::win32::input::{is_vk_pressed, is_window_foreground};
 use crate::win32::window::query_window_info;
 
 const OCR_NOTICE_TTL: Duration = Duration::from_secs(8);
@@ -213,6 +215,12 @@ pub(crate) fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
 
         match std::panic::catch_unwind(|| OcrEngine::new_with_fallback(initial_device)) {
             Ok(Ok((e, fallback_notice))) => {
+                diag::log_step(&format!(
+                    "OCR 引擎初始化完成: device={:?}, provider={}, gpu_available={}",
+                    e.device(),
+                    e.provider_label(),
+                    e.runtime_info().gpu_available
+                ));
                 if let Some(msg) = fallback_notice {
                     lock_unpoisoned(&state.control).ocr_device = e.device();
                     let _ = persist_app_config(&state);
@@ -221,10 +229,13 @@ pub(crate) fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 engine = Some(e);
             }
             Ok(Err(err)) => {
+                diag::log_error(&format!("OCR 引擎加载失败: {err}"));
                 engine_error = Some(err);
             }
             Err(payload) => {
-                engine_error = Some(format!("OCR 引擎初始化崩溃: {}", extract_panic_message(payload)));
+                let msg = format!("OCR 引擎初始化崩溃: {}", extract_panic_message(payload));
+                diag::log_error(&msg);
+                engine_error = Some(msg);
             }
         }
 
@@ -747,25 +758,94 @@ pub(crate) fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
-/// 启动计时按键独立后台调度线程（约 40Hz 高精度 tick，停机时通过 `WakeSignal` 零延迟唤醒）。
+/// 启动计时按键独立后台调度线程（约 40Hz 高精度 tick，并监听全局启停热键与播放启停提示音）。
 pub(crate) fn spawn_key_timer_worker(app: AppHandle, state: Arc<AppState>) {
     std::thread::spawn(move || {
         let mut last_emitted: Option<KeyTimerState> = None;
         let mut last_emit_at = Instant::now();
+        let mut hotkey_was_down = false;
+        let mut last_hotkey_toggle_at: Option<Instant> = None;
 
         loop {
             let seen_seq = state.key_timer_wake.current_seq();
+            let now = Instant::now();
             let target_hwnd = lock_unpoisoned(&state.control).target_hwnd;
+            let is_recording = state.hotkey_recording.load(Ordering::Relaxed);
+
+            let (hotkey_opt, self_injected) = {
+                let kt = lock_unpoisoned(&state.key_timer);
+                let hk = kt.hotkey();
+                let injected = hk
+                    .as_ref()
+                    .is_some_and(|h| kt.is_vk_recently_injected(h.vk_code, now));
+                (hk, injected)
+            };
+
+            let pressed_now = hotkey_opt
+                .as_ref()
+                .is_some_and(|hk| is_hotkey_pressed(hk, is_vk_pressed));
+
+            let mut hotkey_forced_snap: Option<KeyTimerState> = None;
+            if is_recording || self_injected {
+                // 录制按键或引擎自身正在前台注入相同虚拟键期间屏蔽边沿触发，直至用户松键。
+                if pressed_now {
+                    hotkey_was_down = true;
+                }
+            } else {
+                let rising_edge = pressed_now && !hotkey_was_down;
+                hotkey_was_down = pressed_now;
+
+                let cooldown_ok = last_hotkey_toggle_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(350));
+
+                if rising_edge && cooldown_ok {
+                    last_hotkey_toggle_at = Some(now);
+                    let mut cue_started: Option<bool> = None;
+                    let snap_after_toggle = {
+                        let mut kt = lock_unpoisoned(&state.key_timer);
+                        if kt.is_running() {
+                            let mut sender = Win32KeySender;
+                            kt.stop(&mut sender, None);
+                            cue_started = Some(false);
+                        } else {
+                            match kt.start(target_hwnd) {
+                                Ok(()) => {
+                                    cue_started = Some(true);
+                                }
+                                Err(err) => {
+                                    kt.set_last_error(Some(err));
+                                    cue_started = Some(false);
+                                }
+                            }
+                        }
+                        kt.snapshot(now)
+                    };
+                    if let Some(started) = cue_started {
+                        state.alarm.play_hotkey_cue(started);
+                    }
+                    hotkey_forced_snap = Some(snap_after_toggle);
+                }
+            }
+
             let (running, send_mode) = {
                 let kt = lock_unpoisoned(&state.key_timer);
                 (kt.is_running(), kt.send_mode())
             };
 
             if !running {
-                last_emitted = None;
-                state
-                    .key_timer_wake
-                    .wait_timeout_since(seen_seq, Duration::from_secs(1));
+                if let Some(snap) = hotkey_forced_snap {
+                    last_emitted = Some(snap.clone());
+                    last_emit_at = Instant::now();
+                    let _ = app.emit("key-timer-state", snap);
+                } else {
+                    last_emitted = None;
+                }
+                let idle_wait = if hotkey_opt.is_some() {
+                    Duration::from_millis(35)
+                } else {
+                    Duration::from_secs(1)
+                };
+                state.key_timer_wake.wait_timeout_since(seen_seq, idle_wait);
                 continue;
             }
 
@@ -784,7 +864,6 @@ pub(crate) fn spawn_key_timer_worker(app: AppHandle, state: Arc<AppState>) {
                 },
             };
 
-            let now = Instant::now();
             let snap = {
                 let mut kt = lock_unpoisoned(&state.key_timer);
                 let mut sender = Win32KeySender;
@@ -792,17 +871,19 @@ pub(crate) fn spawn_key_timer_worker(app: AppHandle, state: Arc<AppState>) {
                 kt.snapshot(now)
             };
 
-            let structural_change = last_emitted.as_ref().is_none_or(|prev| {
-                prev.running != snap.running
-                    || prev.pause_reason != snap.pause_reason
-                    || prev.last_error != snap.last_error
-                    || prev.statuses.len() != snap.statuses.len()
-                    || prev
-                        .statuses
-                        .iter()
-                        .zip(snap.statuses.iter())
-                        .any(|(a, b)| a.phase != b.phase || a.label != b.label)
-            });
+            let structural_change = hotkey_forced_snap.is_some()
+                || last_emitted.as_ref().is_none_or(|prev| {
+                    prev.running != snap.running
+                        || prev.pause_reason != snap.pause_reason
+                        || prev.last_error != snap.last_error
+                        || prev.hotkey != snap.hotkey
+                        || prev.statuses.len() != snap.statuses.len()
+                        || prev
+                            .statuses
+                            .iter()
+                            .zip(snap.statuses.iter())
+                            .any(|(a, b)| a.phase != b.phase || a.label != b.label)
+                });
 
             if structural_change || last_emit_at.elapsed() >= Duration::from_millis(120) {
                 let changed = last_emitted.as_ref() != Some(&snap);

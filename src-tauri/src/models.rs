@@ -237,6 +237,17 @@ pub struct KeyTimerRule {
     pub duration_secs: f64,
 }
 
+/// 计时按键后台全局启停热键配置（支持单键或 Ctrl/Alt/Shift 组合键）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyTimerHotkey {
+    pub label: String,
+    pub vk_code: u16,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
 /// 单条规则在调度周期内的实时阶段。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -267,6 +278,7 @@ pub struct KeyTimerRowStatus {
 pub struct KeyTimerState {
     pub running: bool,
     pub send_mode: KeySendMode,
+    pub hotkey: Option<KeyTimerHotkey>,
     pub rules: Vec<KeyTimerRule>,
     pub statuses: Vec<KeyTimerRowStatus>,
     pub active_count: usize,

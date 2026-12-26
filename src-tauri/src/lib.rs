@@ -1,7 +1,8 @@
-//! `rust-jarvis`（洛洛音乐）核心库入口：导出子模块并装配 Tauri 窗口、系统托盘与后台工作线程。
+//! `rust-jarvis`（洛洛音乐）核心库入口：初始化启动诊断与异常捕获、导出子模块并装配 Tauri 运行时。
 
 pub mod alarm;
 pub mod config;
+pub mod diag;
 pub mod key_timer;
 pub mod models;
 pub mod ocr;
@@ -23,9 +24,12 @@ use crate::state::{lock_unpoisoned, update_and_emit_snapshot, AppState};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    diag::init();
+    diag::log_step("加载配置文件与初始化共享状态...");
     let shared_state = Arc::new(AppState::default());
 
-    tauri::Builder::default()
+    diag::log_step("初始化 Tauri Builder 与主窗口事件...");
+    let builder = tauri::Builder::default()
         .manage(shared_state.clone())
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -34,6 +38,7 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            diag::log_step("进入 Tauri setup：构建托盘菜单与启动后台工作线程...");
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
             let stop_alarm_item =
                 MenuItem::with_id(app, "stop_alarm", "停止响铃", true, None::<&str>)?;
@@ -101,6 +106,7 @@ pub fn run() {
             let worker_state = app.state::<Arc<AppState>>().inner().clone();
             workers::spawn_monitor_worker(handle.clone(), worker_state.clone());
             workers::spawn_key_timer_worker(handle, worker_state);
+            diag::log_step("Tauri setup 完成，后台监控与计时线程已启动");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -121,8 +127,23 @@ pub fn run() {
             commands::get_key_timer_state,
             commands::save_key_timer_rules,
             commands::set_key_timer_send_mode,
+            commands::set_key_timer_hotkey,
+            commands::set_hotkey_recording,
             commands::set_key_timer_running,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        ]);
+
+    diag::log_step("启动 Tauri WebView2 事件循环...");
+    if let Err(err) = builder.run(tauri::generate_context!()) {
+        let msg = format!(
+            "程序初始化或 WebView2 界面加载失败，请确认：\n\
+             1. 系统已安装 64 位 (x64) Microsoft Edge WebView2 Runtime\n\
+             2. 压缩包全部文件与 DLL 已完整解压到同一目录\n\n\
+             错误详情: {err}\n\n\
+             诊断日志位置:\n{}\n{}",
+            diag::startup_log_path_display(),
+            diag::crash_log_path_display()
+        );
+        diag::log_error(&msg);
+        diag::show_fatal_dialog("洛洛音乐 - 启动失败", &msg);
+    }
 }

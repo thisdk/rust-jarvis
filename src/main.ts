@@ -26,10 +26,10 @@ async function resizeMainWindow(): Promise<void> {
     const targetH = debugExpanded
       ? keyTimerCollapsed
         ? 570
-        : 740
+        : 765
       : keyTimerCollapsed
         ? 350
-        : 530;
+        : 555;
     await win.setSize(new LogicalSize(logicalW, targetH));
   } catch {
     // 非 Tauri 运行环境（如纯浏览器调试）忽略缩放报错

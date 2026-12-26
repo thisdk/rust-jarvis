@@ -9,8 +9,8 @@ use tauri::{AppHandle, Emitter, State, WebviewWindow};
 use crate::alarm::AlarmKind;
 use crate::key_timer::Win32KeySender;
 use crate::models::{
-    CaptureModePreference, KeySendMode, KeyTimerRule, KeyTimerState, MonitorState, MonitorStatus,
-    OcrDevice, PreviewTarget, RoiConfig, WindowInfo,
+    CaptureModePreference, KeySendMode, KeyTimerHotkey, KeyTimerRule, KeyTimerState, MonitorState,
+    MonitorStatus, OcrDevice, PreviewTarget, RoiConfig, WindowInfo,
 };
 use crate::state::{
     lock_unpoisoned, persist_app_config, stop_key_timer_and_emit, update_and_emit_snapshot,
@@ -304,6 +304,36 @@ pub(crate) fn set_key_timer_send_mode(
 
     let _ = app.emit("key-timer-state", snap.clone());
     Ok(snap)
+}
+
+#[tauri::command]
+pub(crate) fn set_key_timer_hotkey(
+    hotkey: Option<KeyTimerHotkey>,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<KeyTimerState, String> {
+    {
+        let mut kt = lock_unpoisoned(&state.key_timer);
+        let _ = kt.set_hotkey(hotkey)?;
+    }
+
+    let persist_err = persist_app_config(state.inner()).err();
+    let snap = {
+        let mut kt = lock_unpoisoned(&state.key_timer);
+        if let Some(err) = persist_err {
+            kt.set_last_error(Some(format!("热键已生效，但保存配置失败: {err}")));
+        }
+        kt.snapshot(Instant::now())
+    };
+
+    state.notify_key_timer();
+    let _ = app.emit("key-timer-state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+pub(crate) fn set_hotkey_recording(recording: bool, state: State<'_, Arc<AppState>>) {
+    state.hotkey_recording.store(recording, Ordering::SeqCst);
 }
 
 #[tauri::command]

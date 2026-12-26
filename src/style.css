@@ -1215,6 +1215,66 @@ body {
   color: var(--text-muted);
 }
 
+.kt-hotkey-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(11, 15, 22, 0.55);
+  border: 1px solid rgba(42, 54, 76, 0.65);
+  flex-shrink: 0;
+}
+
+.kt-hotkey-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.kt-hotkey-btn {
+  min-width: 94px;
+  max-width: 170px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kt-hotkey-btn:hover:not(:disabled) {
+  border-color: var(--gold);
+  color: var(--gold);
+}
+
+.kt-hotkey-btn.unassigned {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.kt-hotkey-btn.recording {
+  border-color: var(--gold);
+  background: var(--gold-soft);
+  color: var(--gold);
+  animation: kt-pulse 1s ease-in-out infinite;
+}
+
+.kt-hotkey-hint {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Lock and gray out all editable controls when timed-key master switch is on */
 .key-timer-panel.is-running .kt-add-btn:disabled,
 .key-timer-panel.is-running .kt-mode-select:disabled {
@@ -1225,6 +1285,7 @@ body {
 
 .key-timer-panel.is-running .kt-input:disabled,
 .key-timer-panel.is-running .kt-key-btn:disabled,
+.key-timer-panel.is-running .kt-hotkey-btn:disabled,
 .key-timer-panel.is-running .kt-del-btn:disabled {
   background: rgba(15, 20, 29, 0.45);
   border-color: rgba(42, 54, 76, 0.4);

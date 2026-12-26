@@ -15,9 +15,10 @@
         "label": "main",
         "title": "洛洛音乐",
         "width": 540,
-        "height": 530,
+        "height": 555,
         "minWidth": 520,
         "minHeight": 360,
+        "backgroundColor": "#0f141d",
         "resizable": true
       }
     ],

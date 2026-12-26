@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{CaptureModePreference, KeySendMode, KeyTimerRule, OcrDevice, RoiConfig};
+use crate::models::{
+    CaptureModePreference, KeySendMode, KeyTimerHotkey, KeyTimerRule, OcrDevice, RoiConfig,
+};
 
 const CONFIG_FILE_NAME: &str = "jarvis-config.json";
 const FALLBACK_APP_DIR: &str = "rust-jarvis";
@@ -22,6 +24,7 @@ pub struct PersistedConfig {
     pub sound_enabled: bool,
     pub chat_sound_enabled: bool,
     pub key_timer_send_mode: KeySendMode,
+    pub key_timer_hotkey: Option<KeyTimerHotkey>,
     pub key_timer_rules: Vec<KeyTimerRule>,
 }
 
@@ -36,6 +39,7 @@ impl Default for PersistedConfig {
             sound_enabled: true,
             chat_sound_enabled: true,
             key_timer_send_mode: KeySendMode::Foreground,
+            key_timer_hotkey: None,
             key_timer_rules: Vec::new(),
         }
     }
@@ -176,6 +180,13 @@ mod tests {
             sound_enabled: false,
             chat_sound_enabled: true,
             key_timer_send_mode: KeySendMode::Background,
+            key_timer_hotkey: Some(KeyTimerHotkey {
+                label: "Ctrl + F8".to_string(),
+                vk_code: 0x77,
+                ctrl: true,
+                alt: false,
+                shift: false,
+            }),
             key_timer_rules: vec![KeyTimerRule {
                 id: 1,
                 enabled: true,
@@ -218,6 +229,7 @@ mod tests {
         assert!(partial.sound_enabled);
         assert!(partial.chat_sound_enabled);
         assert_eq!(partial.key_timer_send_mode, KeySendMode::Background);
+        assert!(partial.key_timer_hotkey.is_none());
         assert!(partial.key_timer_rules.is_empty());
 
         let empty: PersistedConfig = serde_json::from_str("{}").unwrap();

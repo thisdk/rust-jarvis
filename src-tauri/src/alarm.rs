@@ -1,7 +1,11 @@
-//! 双通道提示音控制器：喇叭 20 秒循环报警拥有高优先级，可打断并屏蔽同时到达的 2 秒聊天提示音。
+//! 双通道提示音控制器与热键短提示音合成器。
 //!
-//! 内部采用单个常驻 `Condvar` 定时线程管理自动停音，避免每次响铃都新建 OS 线程与 150ms 空转轮询。
+//! - 喇叭 20 秒循环报警拥有最高优先级，可打断并屏蔽 2 秒聊天提示音与热键提示音；
+//! - 计时按键热键启动/停止分别合成清脆上扬双音（C6→E6）与干脆下降双音（E6→A5），
+//!   不触发界面“停止响铃”报警状态；
+//! - 内部采用单个常驻 `Condvar` 定时线程管理自动停音，避免每次响铃都新建 OS 线程。
 
+use std::f32::consts::TAU;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,6 +39,67 @@ pub fn wav_bytes_to_aligned_words(bytes: &[u8]) -> Vec<u16> {
     words
 }
 
+/// 合成两段带平滑余弦淡入淡出包络的 16kHz 16-bit 单声道 PCM WAV（用于热键启停即时反馈）。
+fn build_two_tone_pcm_wav(
+    freq1_hz: f32,
+    dur1_ms: u32,
+    gap_ms: u32,
+    freq2_hz: f32,
+    dur2_ms: u32,
+) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 16_000;
+    let s1 = (SAMPLE_RATE * dur1_ms) / 1000;
+    let sg = (SAMPLE_RATE * gap_ms) / 1000;
+    let s2 = (SAMPLE_RATE * dur2_ms) / 1000;
+    let total_samples = (s1 + sg + s2) as usize;
+    let data_bytes = (total_samples * 2) as u32;
+
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM audio format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // Byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let push_tone = |buf: &mut Vec<u8>, freq_hz: f32, n_samples: u32| {
+        let fade_in = ((SAMPLE_RATE * 8) / 1000).max(1) as f32;
+        let fade_out = ((SAMPLE_RATE * 16) / 1000).max(1) as f32;
+        for i in 0..n_samples {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let remain = (n_samples - 1 - i) as f32;
+            let env_in = if (i as f32) < fade_in {
+                0.5 * (1.0 - (std::f32::consts::PI * (i as f32) / fade_in).cos())
+            } else {
+                1.0
+            };
+            let env_out = if remain < fade_out {
+                0.5 * (1.0 - (std::f32::consts::PI * remain / fade_out).cos())
+            } else {
+                1.0
+            };
+            let sig =
+                0.82 * (TAU * freq_hz * t).sin() + 0.18 * (TAU * (freq_hz * 2.0) * t).sin();
+            let sample = (sig * env_in * env_out * 9500.0).clamp(-32767.0, 32767.0) as i16;
+            buf.extend_from_slice(&sample.to_le_bytes());
+        }
+    };
+
+    push_tone(&mut wav, freq1_hz, s1);
+    for _ in 0..sg {
+        wav.extend_from_slice(&0i16.to_le_bytes());
+    }
+    push_tone(&mut wav, freq2_hz, s2);
+    wav
+}
+
 fn megaphone_wav_words() -> &'static Vec<u16> {
     static WAV_DATA: OnceLock<Vec<u16>> = OnceLock::new();
     WAV_DATA.get_or_init(|| wav_bytes_to_aligned_words(MEGAPHONE_WAV_BYTES))
@@ -43,6 +108,22 @@ fn megaphone_wav_words() -> &'static Vec<u16> {
 fn chat_chime_wav_words() -> &'static Vec<u16> {
     static WAV_DATA: OnceLock<Vec<u16>> = OnceLock::new();
     WAV_DATA.get_or_init(|| wav_bytes_to_aligned_words(CHAT_WAV_BYTES))
+}
+
+fn hotkey_start_wav_words() -> &'static Vec<u16> {
+    static WAV_DATA: OnceLock<Vec<u16>> = OnceLock::new();
+    WAV_DATA.get_or_init(|| {
+        let wav = build_two_tone_pcm_wav(1046.5, 90, 20, 1318.5, 130);
+        wav_bytes_to_aligned_words(&wav)
+    })
+}
+
+fn hotkey_stop_wav_words() -> &'static Vec<u16> {
+    static WAV_DATA: OnceLock<Vec<u16>> = OnceLock::new();
+    WAV_DATA.get_or_init(|| {
+        let wav = build_two_tone_pcm_wav(1318.5, 90, 20, 880.0, 140);
+        wav_bytes_to_aligned_words(&wav)
+    })
 }
 
 #[derive(Debug, Default)]
@@ -101,6 +182,29 @@ impl AlarmController {
         self.start_alarm(AlarmKind::Chat, Duration::from_millis(2300), false);
     }
 
+    /// 播放计时按键热键启停短提示音（高优先级喇叭报警期间静默让步，且不触发停止响铃按钮）。
+    pub fn play_hotkey_cue(&self, started: bool) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.kind == Some(AlarmKind::Megaphone) {
+                return;
+            }
+            if guard.kind == Some(AlarmKind::Chat) {
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.kind = None;
+                guard.deadline = None;
+                cvar.notify_all();
+            }
+        }
+        let words = if started {
+            hotkey_start_wav_words()
+        } else {
+            hotkey_stop_wav_words()
+        };
+        play_native_words(words, false);
+    }
+
     fn start_alarm(&self, kind: AlarmKind, duration: Duration, looped: bool) {
         let should_spawn = {
             let (lock, cvar) = &*self.shared;
@@ -123,26 +227,23 @@ impl AlarmController {
             spawn_alarm_timer_worker(self.shared.clone());
         }
 
-        play_native_sound(kind, looped);
+        let words = match kind {
+            AlarmKind::Megaphone => megaphone_wav_words(),
+            AlarmKind::Chat => chat_chime_wav_words(),
+        };
+        play_native_words(words, looped);
     }
 
     pub fn stop(&self) {
-        let was_active = {
+        {
             let (lock, cvar) = &*self.shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let active = guard.kind.is_some();
             guard.generation = guard.generation.wrapping_add(1);
             guard.kind = None;
             guard.deadline = None;
             cvar.notify_all();
-            active
-        };
-        if was_active {
-            purge_native_sound();
-        } else {
-            // 即便状态已归零仍调用一次静音，确保外部中断状态与系统音频通道严格一致。
-            purge_native_sound();
         }
+        purge_native_sound();
     }
 
     pub fn stop_kind(&self, target: AlarmKind) {
@@ -202,11 +303,7 @@ fn spawn_alarm_timer_worker(shared: Arc<(Mutex<AlarmInner>, Condvar)>) {
     });
 }
 
-fn play_native_sound(kind: AlarmKind, looped: bool) {
-    let words = match kind {
-        AlarmKind::Megaphone => megaphone_wav_words(),
-        AlarmKind::Chat => chat_chime_wav_words(),
-    };
+fn play_native_words(words: &[u16], looped: bool) {
     #[cfg(windows)]
     {
         use windows::core::PCWSTR;
@@ -282,6 +379,25 @@ mod tests {
     #[test]
     fn embedded_megaphone_wav_is_valid_pcm() {
         assert_valid_pcm_wav(MEGAPHONE_WAV_BYTES, 16_000, 4.0, 5.0);
+    }
+
+    #[test]
+    fn synthesized_hotkey_cues_are_valid_pcm_and_respect_alarm_priority() {
+        let start_wav = build_two_tone_pcm_wav(1046.5, 90, 20, 1318.5, 130);
+        let stop_wav = build_two_tone_pcm_wav(1318.5, 90, 20, 880.0, 140);
+        assert_valid_pcm_wav(&start_wav, 16_000, 0.20, 0.30);
+        assert_valid_pcm_wav(&stop_wav, 16_000, 0.20, 0.30);
+
+        let controller = AlarmController::new();
+        controller.trigger_megaphone_20s();
+        controller.play_hotkey_cue(true);
+        assert_eq!(controller.active_kind(), Some(AlarmKind::Megaphone));
+
+        controller.stop();
+        controller.trigger_chat_2s();
+        assert_eq!(controller.active_kind(), Some(AlarmKind::Chat));
+        controller.play_hotkey_cue(false);
+        assert_eq!(controller.active_kind(), None);
     }
 
     #[test]

@@ -92,6 +92,15 @@ export interface PickerHoverInfo {
 
 export type KeySendMode = "foreground" | "background";
 
+/** 计时按键全局启停热键配置（支持单键或修饰组合键）。 */
+export interface KeyTimerHotkey {
+  label: string;
+  vkCode: number;
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+}
+
 export interface KeyTimerRule {
   id: number;
   enabled: boolean;
@@ -124,6 +133,7 @@ export interface KeyTimerRowStatus {
 export interface KeyTimerState {
   running: boolean;
   sendMode: KeySendMode;
+  hotkey: KeyTimerHotkey | null;
   rules: KeyTimerRule[];
   statuses: KeyTimerRowStatus[];
   activeCount: number;

@@ -102,6 +102,7 @@ pub(crate) struct AppState {
     pub picking: Arc<AtomicBool>,
     pub alarm: Arc<AlarmController>,
     pub key_timer: Mutex<KeyTimerEngine>,
+    pub hotkey_recording: Arc<AtomicBool>,
     pub monitor_wake: WakeSignal,
     pub key_timer_wake: WakeSignal,
 }
@@ -137,7 +138,9 @@ impl Default for AppState {
             key_timer: Mutex::new(KeyTimerEngine::new(
                 cfg.key_timer_send_mode,
                 cfg.key_timer_rules,
+                cfg.key_timer_hotkey,
             )),
+            hotkey_recording: Arc::new(AtomicBool::new(false)),
             monitor_wake: WakeSignal::default(),
             key_timer_wake: WakeSignal::default(),
         }
@@ -217,9 +220,9 @@ pub(crate) fn persist_app_config(state: &Arc<AppState>) -> Result<(), String> {
             ctrl.chat_sound_enabled,
         )
     };
-    let (key_timer_send_mode, key_timer_rules) = {
+    let (key_timer_send_mode, key_timer_hotkey, key_timer_rules) = {
         let kt = lock_unpoisoned(&state.key_timer);
-        (kt.send_mode(), kt.rules())
+        (kt.send_mode(), kt.hotkey(), kt.rules())
     };
     config::save_config(&PersistedConfig {
         ocr_device,
@@ -229,6 +232,7 @@ pub(crate) fn persist_app_config(state: &Arc<AppState>) -> Result<(), String> {
         sound_enabled,
         chat_sound_enabled,
         key_timer_send_mode,
+        key_timer_hotkey,
         key_timer_rules,
     })
 }

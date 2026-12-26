@@ -119,7 +119,22 @@ const CODE_MAP: Record<string, KeyDescriptor> = {
   Comma: { keyLabel: ",", vkCode: 0xbc, scanCode: 0x33, extended: false },
   Period: { keyLabel: ".", vkCode: 0xbe, scanCode: 0x34, extended: false },
   Slash: { keyLabel: "/", vkCode: 0xbf, scanCode: 0x35, extended: false },
+  PrintScreen: { keyLabel: "PrtSc", vkCode: 0x2c, scanCode: 0x37, extended: true },
+  ScrollLock: { keyLabel: "ScrLk", vkCode: 0x91, scanCode: 0x46, extended: false },
+  Pause: { keyLabel: "Pause", vkCode: 0x13, scanCode: 0x45, extended: false },
 };
+
+/** 判断是否为纯粹修饰键（用于在组合热键录制阶段持续等待主键）。 */
+export function isModifierCode(code: string): boolean {
+  return (
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "ShiftLeft" ||
+    code === "ShiftRight"
+  );
+}
 
 /** Maps a DOM `KeyboardEvent` to its Win32 VK/scan-code descriptor, or `null` if ignored/unsupported. */
 export function mapKeyboardEventToKey(e: KeyboardEvent): KeyDescriptor | null {
