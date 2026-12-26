@@ -954,11 +954,11 @@ mod tests {
     fn same_vk_rules_share_hold_without_premature_keyup() {
         let t0 = Instant::now();
         let mut sender = MockKeySender::default();
-        // 规则 1：F1 每 0.2s 短按；规则 2：同一 F1 每 5s 按住 1.0s
+        // 规则 1：F1 每 0.6s 短按（下次触发 1300ms）；规则 2：同一 F1 每 5s 按住 1.0s（100..1100ms）
         let mut engine = KeyTimerEngine::new(
             KeySendMode::Foreground,
             vec![
-                rule(1, true, 0x70, 0.2, 0.0),
+                rule(1, true, 0x70, 0.6, 0.0),
                 rule(2, true, 0x70, 5.0, 1.0),
             ],
         );
@@ -977,19 +977,24 @@ mod tests {
         assert_eq!(sender.events.len(), 3);
         assert!(!sender.events[2].3); // KeyDown
 
-        // t=250ms: rule 1 再次触发；t=300ms: rule 1 结束短按，但因 rule 2 仍在按住 F1，不应提前抬键
-        let t250 = t0 + Duration::from_millis(250);
-        engine.tick(t250, TargetWindowState::Ready(88), &mut sender);
-        let t300 = t0 + Duration::from_millis(300);
-        engine.tick(t300, TargetWindowState::Ready(88), &mut sender);
+        // t=650ms: rule 1 再次触发；t=700ms: rule 1 结束短按，但因 rule 2 仍在按住 F1，不应提前抬键
+        let t650 = t0 + Duration::from_millis(650);
+        engine.tick(t650, TargetWindowState::Ready(88), &mut sender);
+        let t700 = t0 + Duration::from_millis(700);
+        engine.tick(t700, TargetWindowState::Ready(88), &mut sender);
+        assert_eq!(sender.events.len(), 4);
         assert!(
             !sender.events[3..].iter().any(|e| e.3),
             "should not emit KeyUp while sibling rule still holds F1"
         );
 
-        // t=1100ms: rule 2 到期释放（且 rule 1 未处于按下状态），此时发出唯一一次 KeyUp
+        // t=1100ms: rule 2 到期释放（且 rule 1 下次触发为 1300ms 尚未到期），此时发出唯一一次 KeyUp
         let t1100 = t0 + Duration::from_millis(1100);
         engine.tick(t1100, TargetWindowState::Ready(88), &mut sender);
-        assert!(sender.events.last().unwrap().3);
+        assert_eq!(sender.events.len(), 5);
+        assert_eq!(
+            sender.events[4],
+            (88, KeySendMode::Foreground, 0x70, true, false)
+        );
     }
 }

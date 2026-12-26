@@ -211,11 +211,10 @@ fn init_ort_once() -> Result<OcrRuntimeInfo, String> {
         }
     }
 
-    let mut gpu_reason: Option<String> = None;
-
-    if let Some(gpu_dll) = collect_ort_candidates("ort-gpu/onnxruntime.dll")
-        .into_iter()
-        .find(|p| p.is_file())
+    let gpu_reason: Option<String> = if let Some(gpu_dll) =
+        collect_ort_candidates("ort-gpu/onnxruntime.dll")
+            .into_iter()
+            .find(|p| p.is_file())
     {
         let gpu_abs = make_absolute(gpu_dll);
         match preload_ort_dll(&gpu_abs) {
@@ -230,24 +229,22 @@ fn init_ort_once() -> Result<OcrRuntimeInfo, String> {
                 Err(err) => {
                     // DirectML 运行时加载成功但环境初始化失败：释放句柄后再回退根目录 CPU 版。
                     let _ = unsafe { FreeLibrary(hmod) };
-                    gpu_reason = Some(format!(
+                    Some(format!(
                         "初始化 DirectML GPU 运行时失败，已自动回退 CPU: {err}"
-                    ));
+                    ))
                 }
             },
             Ok((hmod, false)) => {
                 let _ = unsafe { FreeLibrary(hmod) };
-                gpu_reason = Some("ort-gpu/onnxruntime.dll 未导出 DirectML GPU 接口".to_string());
+                Some("ort-gpu/onnxruntime.dll 未导出 DirectML GPU 接口".to_string())
             }
-            Err(err) => {
-                gpu_reason = Some(format!(
-                    "当前系统不支持 DirectML GPU（可能为 Win10 1809/LTSC 2019 或缺少 DX12 组件），已自动回退 CPU: {err}"
-                ));
-            }
+            Err(err) => Some(format!(
+                "当前系统不支持 DirectML GPU（可能为 Win10 1809/LTSC 2019 或缺少 DX12 组件），已自动回退 CPU: {err}"
+            )),
         }
     } else {
-        gpu_reason = Some("未检测到 ort-gpu/onnxruntime.dll，当前仅可使用 CPU 识别".to_string());
-    }
+        Some("未检测到 ort-gpu/onnxruntime.dll，当前仅可使用 CPU 识别".to_string())
+    };
 
     let cpu_dll = collect_ort_candidates("onnxruntime.dll")
         .into_iter()
