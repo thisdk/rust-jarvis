@@ -66,6 +66,24 @@
         </div>
 
         <div class="bar-right">
+          <div id="ocr-device-group" class="ocr-device-group" role="group" aria-label="OCR 识别设备">
+            <button
+              id="ocr-cpu-btn"
+              type="button"
+              class="ocr-dev-btn active"
+              title="使用 CPU 进行文字识别（低游戏干扰，兼容性最好）"
+            >
+              CPU识别
+            </button>
+            <button
+              id="ocr-gpu-btn"
+              type="button"
+              class="ocr-dev-btn"
+              title="使用 DirectML GPU 进行文字识别（支持 NVIDIA / AMD / Intel 显卡）"
+            >
+              GPU识别
+            </button>
+          </div>
           <button
             id="pin-btn"
             type="button"
@@ -120,6 +138,74 @@
           </div>
           <div id="chat-list" class="chat-list">
             <div class="chat-empty">暂无聊天消息</div>
+          </div>
+        </section>
+
+        <section id="key-timer-panel" class="panel-card key-timer-panel">
+          <div class="panel-header kt-header">
+            <div class="kt-title-group">
+              <button
+                id="kt-collapse-btn"
+                type="button"
+                class="kt-collapse-btn"
+                title="折叠/展开计时按键面板"
+                aria-expanded="true"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M6 9l6 6 6-6"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+              <span class="panel-title">计时按键</span>
+              <span id="kt-summary" class="kt-summary">待机</span>
+            </div>
+
+            <div class="kt-actions">
+              <select
+                id="kt-mode-select"
+                class="mode-select kt-mode-select"
+                title="前台：仅游戏窗口在前台时发送扫描码；后台：向绑定窗口发送按键消息"
+              >
+                <option value="foreground">前台</option>
+                <option value="background">后台</option>
+              </select>
+              <button id="kt-add-btn" type="button" class="chip-btn kt-add-btn">+ 添加</button>
+              <label
+                class="switch-toggle"
+                title="独立启动开关：开启后先立即触发一次并循环倒计时，同时锁定表格不可修改"
+              >
+                <input id="kt-master-toggle" type="checkbox" />
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+                <span id="kt-master-label" class="switch-label">已停止</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="kt-body" class="kt-body">
+            <div id="kt-notice" class="kt-notice hidden"></div>
+            <div class="kt-table-wrap">
+              <table class="kt-table">
+                <thead>
+                  <tr>
+                    <th class="col-enable">启用</th>
+                    <th class="col-name">名称</th>
+                    <th class="col-key">按键</th>
+                    <th class="col-interval">间隔</th>
+                    <th class="col-duration">持续</th>
+                    <th class="col-status">状态</th>
+                    <th class="col-del" aria-label="删除"></th>
+                  </tr>
+                </thead>
+                <tbody id="kt-tbody"></tbody>
+              </table>
+              <div id="kt-empty" class="kt-empty">点击“+ 添加”新增计时按键规则</div>
+            </div>
           </div>
         </section>
       </main>

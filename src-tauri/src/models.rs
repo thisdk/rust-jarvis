@@ -115,6 +115,24 @@ pub enum MonitorStatus {
     Error,
 }
 
+/// Which OCR compute device is selected.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrDevice {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+impl OcrDevice {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+        }
+    }
+}
+
 /// Full UI snapshot emitted from Rust to the H5 frontend.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +140,11 @@ pub struct MonitorState {
     pub status: MonitorStatus,
     pub engine_ready: bool,
     pub engine_error: Option<String>,
+    pub ocr_device: OcrDevice,
+    pub ocr_switching: bool,
+    pub gpu_available: bool,
+    pub gpu_unavailable_reason: Option<String>,
+    pub ocr_provider: String,
     pub window: Option<WindowInfo>,
     pub megaphone: Option<MegaphoneMessage>,
     pub capture_backend: String,
@@ -147,6 +170,11 @@ impl Default for MonitorState {
             status: MonitorStatus::LoadingEngine,
             engine_ready: false,
             engine_error: None,
+            ocr_device: OcrDevice::Cpu,
+            ocr_switching: false,
+            gpu_available: false,
+            gpu_unavailable_reason: None,
+            ocr_provider: String::new(),
             window: None,
             megaphone: None,
             capture_backend: String::new(),
@@ -177,4 +205,65 @@ pub struct PickerHoverInfo {
     pub process_name: String,
     pub client_width: u32,
     pub client_height: u32,
+}
+
+/// Keyboard injection backend for timed key presses.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySendMode {
+    #[default]
+    Foreground,
+    Background,
+}
+
+/// Single user-configured timed key rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyTimerRule {
+    pub id: u64,
+    pub enabled: bool,
+    pub name: String,
+    pub key_label: String,
+    pub vk_code: u16,
+    pub scan_code: u16,
+    pub extended: bool,
+    pub interval_secs: f64,
+    pub duration_secs: f64,
+}
+
+/// Live runtime phase of a timed key rule.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyTimerPhase {
+    Disabled,
+    #[default]
+    Idle,
+    WaitingTrigger,
+    Countdown,
+    Holding,
+    Paused,
+}
+
+/// Live countdown/status snapshot for one row in the timed-key table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyTimerRowStatus {
+    pub rule_id: u64,
+    pub phase: KeyTimerPhase,
+    pub remaining_ms: u64,
+    pub total_ms: u64,
+    pub label: String,
+}
+
+/// Full snapshot of the timed-key scheduler emitted via `key-timer-state`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyTimerState {
+    pub running: bool,
+    pub send_mode: KeySendMode,
+    pub rules: Vec<KeyTimerRule>,
+    pub statuses: Vec<KeyTimerRowStatus>,
+    pub active_count: usize,
+    pub pause_reason: Option<String>,
+    pub last_error: Option<String>,
 }

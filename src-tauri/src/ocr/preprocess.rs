@@ -1,62 +1,7 @@
-use std::path::{Path, PathBuf};
-
-use image::imageops::FilterType;
 use image::{Rgb, RgbImage};
-use ort::session::builder::GraphOptimizationLevel;
-use paddle_ocr_rs::ocr_lite::OcrLite;
 
-use crate::models::{MegaphoneMessage, RoiConfig};
-use crate::parser::{
-    parse_chat_lines_by_slots, parse_megaphone_blocks, ChatLineSlot, DetectedBlock,
-};
-
-const DET_MODEL_FILE: &str = "ch_PP-OCRv5_mobile_det.onnx";
-const CLS_MODEL_FILE: &str = "ch_ppocr_mobile_v2.0_cls_infer.onnx";
-const REC_MODEL_FILE: &str = "ch_PP-OCRv5_rec_mobile_infer.onnx";
-
-/// Locates the directory containing the three PaddleOCR ONNX model files.
-pub fn find_models_dir() -> Result<PathBuf, String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    if let Ok(env_dir) = std::env::var("JARVIS_MODELS_DIR") {
-        if !env_dir.trim().is_empty() {
-            candidates.push(PathBuf::from(env_dir));
-        }
-    }
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            candidates.push(exe_dir.join("models"));
-            if let Some(parent) = exe_dir.parent() {
-                candidates.push(parent.join("models"));
-            }
-        }
-    }
-
-    candidates.push(PathBuf::from("models"));
-    candidates.push(PathBuf::from("../models"));
-
-    for dir in &candidates {
-        if has_all_models(dir) {
-            return Ok(dir.clone());
-        }
-    }
-
-    let searched = candidates
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(format!(
-        "找不到 OCR 模型文件 ({DET_MODEL_FILE}, {CLS_MODEL_FILE}, {REC_MODEL_FILE})，已检查: {searched}"
-    ))
-}
-
-fn has_all_models(dir: &Path) -> bool {
-    dir.join(DET_MODEL_FILE).is_file()
-        && dir.join(CLS_MODEL_FILE).is_file()
-        && dir.join(REC_MODEL_FILE).is_file()
-}
+use crate::models::RoiConfig;
+use crate::parser::ChatLineSlot;
 
 /// Crops the configured normalized ROI from a client-area RGB image.
 pub fn crop_roi(img: &RgbImage, roi: &RoiConfig) -> RgbImage {
@@ -79,199 +24,6 @@ pub fn crop_roi(img: &RgbImage, roi: &RoiConfig) -> RgbImage {
         .min(img_h - y);
 
     image::imageops::crop_imm(img, x, y, w, h).to_image()
-}
-
-#[cfg(windows)]
-fn make_absolute(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(&path))
-            .unwrap_or(path)
-    }
-}
-
-fn resolve_onnxruntime_path() -> Result<Option<PathBuf>, String> {
-    #[cfg(windows)]
-    {
-        if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
-            let trimmed = env_path.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_file() {
-                    return Ok(Some(make_absolute(p)));
-                }
-                return Err(format!("找不到指定的 onnxruntime.dll: {trimmed}"));
-            }
-        }
-
-        let mut candidates = Vec::new();
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                candidates.push(exe_dir.join("onnxruntime.dll"));
-            }
-        }
-        candidates.push(PathBuf::from("onnxruntime.dll"));
-
-        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-            return Ok(Some(make_absolute(found)));
-        }
-
-        Err("找不到 onnxruntime.dll，请将压缩包完整解压到同一目录后再运行".to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(None)
-    }
-}
-
-#[cfg(windows)]
-fn preload_onnxruntime_dll(path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
-
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // Intentionally keep the HMODULE loaded for process lifetime so bundled CRT/provider DLLs
-    // resolved next to onnxruntime.dll stay pinned when `ort` opens it.
-    match unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH) } {
-        Ok(_hmodule) => Ok(()),
-        Err(err) => {
-            let raw_code = err.code().0 as u32;
-            let win32_code = ((raw_code >> 16) == 0x8007).then_some(raw_code & 0xFFFF);
-            let hint = match win32_code {
-                Some(126) => "缺少依赖 DLL（如 VCRUNTIME140_1.dll / MSVCP140_1.dll / MSVCP140.dll），请完整解压压缩包或安装 VC++ 2015-2022 (x64) 运行库",
-                Some(127) => "系统运行库版本过旧或缺少入口点，请确保同目录包含完整运行库 DLL 或安装最新版 VC++ 2015-2022 (x64)",
-                Some(193) => "DLL 位数与程序不匹配或文件已损坏（需 64 位 x64 版本）",
-                _ => return Err(format!("加载 onnxruntime.dll 失败 ({}): {err}", path.display())),
-            };
-            Err(format!("加载 onnxruntime.dll 失败: {hint} ({err})"))
-        }
-    }
-}
-
-/// PaddleOCR ONNX inference wrapper dedicated to the monitor background thread.
-pub struct OcrEngine {
-    lite: OcrLite,
-}
-
-impl OcrEngine {
-    pub fn new() -> Result<Self, String> {
-        if let Some(dll_path) = resolve_onnxruntime_path()? {
-            #[cfg(windows)]
-            preload_onnxruntime_dll(&dll_path)?;
-
-            let dll_path_str = dll_path.to_string_lossy().into_owned();
-            ort::init_from(&dll_path_str)
-                .commit()
-                .map_err(|e| format!("初始化 ONNX Runtime 环境失败 ({dll_path_str}): {e}"))?;
-        }
-        let dir = find_models_dir()?;
-        let det_path = dir.join(DET_MODEL_FILE);
-        let cls_path = dir.join(CLS_MODEL_FILE);
-        let rec_path = dir.join(REC_MODEL_FILE);
-
-        let mut lite = OcrLite::new();
-        lite.init_models_custom(
-            &det_path.to_string_lossy(),
-            &cls_path.to_string_lossy(),
-            &rec_path.to_string_lossy(),
-            |builder| {
-                builder
-                    .with_optimization_level(GraphOptimizationLevel::Level3)?
-                    .with_intra_threads(1)?
-                    .with_inter_threads(1)?
-                    .with_parallel_execution(false)?
-                    .with_intra_op_spinning(false)?
-                    .with_inter_op_spinning(false)
-            },
-        )
-        .map_err(|e| format!("加载 OCR 模型失败: {e}"))?;
-
-        Ok(Self { lite })
-    }
-
-    /// Runs OCR on a cropped ROI image and parses a megaphone message if present.
-    pub fn recognize_megaphone(&mut self, roi_img: &RgbImage) -> Result<Option<MegaphoneMessage>, String> {
-        let blocks = self.detect_blocks(roi_img)?;
-        Ok(parse_megaphone_blocks(&blocks))
-    }
-
-    /// Runs OCR on a pre-extracted white-text chat canvas and maps blocks to row slots.
-    pub fn recognize_prepared_chat(
-        &mut self,
-        prepared: &PreparedChatCanvas,
-    ) -> Result<Vec<String>, String> {
-        let blocks = self.detect_blocks_with_scale(&prepared.canvas, prepared.ocr_scale)?;
-        Ok(parse_chat_lines_by_slots(
-            &blocks,
-            &prepared.slots,
-            prepared.ocr_scale,
-        ))
-    }
-
-    /// Runs OCR on the bottom-left chat ROI and returns ordered visible white-text chat lines.
-    pub fn recognize_chat_lines(&mut self, roi_img: &RgbImage) -> Result<Vec<String>, String> {
-        let Some(prepared) = extract_white_chat_canvas(roi_img) else {
-            return Ok(Vec::new());
-        };
-        self.recognize_prepared_chat(&prepared)
-    }
-
-    pub fn detect_blocks(&mut self, roi_img: &RgbImage) -> Result<Vec<DetectedBlock>, String> {
-        self.detect_blocks_with_scale(roi_img, 1.5)
-    }
-
-    fn detect_blocks_with_scale(
-        &mut self,
-        roi_img: &RgbImage,
-        scale: f32,
-    ) -> Result<Vec<DetectedBlock>, String> {
-        if roi_img.width() < 8 || roi_img.height() < 8 {
-            return Ok(Vec::new());
-        }
-
-        // Scale up small game bitmap fonts (~12-13px -> ~20-24px) while keeping max_side_len = 0
-        // to avoid unintended downscaling.
-        let up_w = ((roi_img.width() as f32) * scale).round().max(1.0) as u32;
-        let up_h = ((roi_img.height() as f32) * scale).round().max(1.0) as u32;
-        let upscaled = image::imageops::resize(roi_img, up_w, up_h, FilterType::Triangle);
-
-        let result = self
-            .lite
-            .detect(&upscaled, 16, 0, 0.45, 0.30, 1.6, false, false)
-            .map_err(|e| format!("OCR 推理失败: {e}"))?;
-
-        let blocks = result
-            .text_blocks
-            .into_iter()
-            .filter_map(|tb| {
-                if tb.box_points.is_empty() {
-                    return None;
-                }
-                let x_min = tb.box_points.iter().map(|p| p.x).min().unwrap_or(0);
-                let y_min = tb.box_points.iter().map(|p| p.y).min().unwrap_or(0);
-                let x_max = tb.box_points.iter().map(|p| p.x).max().unwrap_or(0);
-                let y_max = tb.box_points.iter().map(|p| p.y).max().unwrap_or(0);
-                Some(DetectedBlock {
-                    text: tb.text,
-                    score: tb.text_score,
-                    x_min,
-                    y_min,
-                    x_max,
-                    y_max,
-                })
-            })
-            .collect();
-
-        Ok(blocks)
-    }
 }
 
 /// Fast subsampled pixel-difference check used to skip OCR when an ROI is visually unchanged.
@@ -629,6 +381,8 @@ pub fn chat_canvas_changed(prev: &RgbImage, curr: &RgbImage) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -649,17 +403,6 @@ mod tests {
             }
         }
         assert!(roi_has_meaningful_change(&img1, &img_text));
-    }
-
-    #[test]
-    fn ocr_engine_loads_models_and_runs_smoke_test() {
-        let mut engine = OcrEngine::new().expect("OCR models must load in test environment");
-        let blank_client = RgbImage::new(640, 180);
-        let roi_img = crop_roi(&blank_client, &RoiConfig::default());
-        let res = engine
-            .recognize_megaphone(&roi_img)
-            .expect("OCR inference should succeed on valid RGB crop");
-        assert!(res.is_none());
     }
 
     #[test]

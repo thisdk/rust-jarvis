@@ -85,6 +85,37 @@ jobs:
             }
           }
 
+      - name: Cache DirectML GPU ONNX Runtime (win-x64 1.22.0)
+        uses: actions/cache@v4
+        with:
+          path: ort-gpu-runtime
+          key: ort-dml-win-x64-1.22.0-v1
+
+      - name: Download DirectML GPU ONNX Runtime if needed
+        run: |
+          $gpuDlls = @(
+            "ort-gpu-runtime/onnxruntime.dll",
+            "ort-gpu-runtime/DirectML.dll",
+            "ort-gpu-runtime/onnxruntime_providers_shared.dll"
+          )
+          $missing = $gpuDlls | Where-Object { -not (Test-Path $_) }
+          if ($missing.Count -gt 0) {
+            $zipPath = Join-Path $env:RUNNER_TEMP "onnxruntime-directml.zip"
+            $extractDir = Join-Path $env:RUNNER_TEMP "ort-dml-whl"
+            if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path "ort-gpu-runtime" | Out-Null
+            Invoke-WebRequest -Uri "https://files.pythonhosted.org/packages/a4/71/2d02cca14f1303616b0cf7ff0cf65f70fe2f4c46792db6af35f7f240a777/onnxruntime_directml-1.22.0-cp310-cp310-win_amd64.whl" -OutFile $zipPath
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            Copy-Item (Join-Path $extractDir "onnxruntime/capi/onnxruntime.dll") -Destination "ort-gpu-runtime/" -Force
+            Copy-Item (Join-Path $extractDir "onnxruntime/capi/DirectML.dll") -Destination "ort-gpu-runtime/" -Force
+            Copy-Item (Join-Path $extractDir "onnxruntime/capi/onnxruntime_providers_shared.dll") -Destination "ort-gpu-runtime/" -Force
+          }
+          foreach ($f in $gpuDlls) {
+            if (-not (Test-Path $f)) {
+              throw "Missing required DirectML ONNX Runtime file: $f"
+            }
+          }
+
       - name: Install frontend dependencies and build H5
         run: |
           npm ci
@@ -103,7 +134,9 @@ jobs:
         run: |
           $pkgDir = "dist-portable/rust-jarvis-win-x64"
           $modelsOut = Join-Path $pkgDir "models"
+          $gpuOut = Join-Path $pkgDir "ort-gpu"
           New-Item -ItemType Directory -Force -Path $modelsOut | Out-Null
+          New-Item -ItemType Directory -Force -Path $gpuOut | Out-Null
 
           $exePath = "src-tauri/target/release/rust-jarvis.exe"
           if (-not (Test-Path $exePath)) {
@@ -112,6 +145,7 @@ jobs:
           Copy-Item $exePath -Destination $pkgDir -Force
           Copy-Item "ort-runtime/onnxruntime.dll" -Destination $pkgDir -Force
           Copy-Item "ort-runtime/onnxruntime_providers_shared.dll" -Destination $pkgDir -Force
+          Copy-Item "ort-gpu-runtime/*.dll" -Destination $gpuOut -Force
           Copy-Item "models/*.onnx" -Destination $modelsOut -Force
 
           # Bundle MSVC 2015-2022 x64 CRT DLLs so clean Windows 10 LTSC 2019 (1809) runs without preinstalled VC++ Redist
@@ -143,8 +177,9 @@ jobs:
           import glob, os, struct
 
           pkg_dir = "dist-portable/rust-jarvis-win-x64"
+          gpu_dir = os.path.join(pkg_dir, "ort-gpu")
 
-          def list_pe_imports(path):
+          def parse_pe(path):
               pe = open(path, "rb").read()
               e_lfanew = struct.unpack_from("<I", pe, 0x3C)[0]
               assert pe[e_lfanew:e_lfanew+4] == b"PE\0\0", f"Not PE: {path}"
@@ -153,6 +188,7 @@ jobs:
               opt_off = e_lfanew + 24
               magic = struct.unpack_from("<H", pe, opt_off)[0]
               assert magic == 0x20B, f"Not PE32+: {path}"
+              exp_rva, exp_size = struct.unpack_from("<II", pe, opt_off + 112)
               imp_rva, _ = struct.unpack_from("<II", pe, opt_off + 112 + 8)
               sections = []
               sec_off = opt_off + opt_size
@@ -178,14 +214,23 @@ jobs:
                           break
                       imports.append(read_cstr(name_rva))
                       off += 20
-              return imports
+              exports = []
+              if exp_rva and exp_size:
+                  exp_off = rva_to_off(exp_rva)
+                  num_names = struct.unpack_from("<I", pe, exp_off + 24)[0]
+                  names_rva = struct.unpack_from("<I", pe, exp_off + 32)[0]
+                  names_off = rva_to_off(names_rva)
+                  for i in range(num_names):
+                      name_rva = struct.unpack_from("<I", pe, names_off + i * 4)[0]
+                      exports.append(read_cstr(name_rva))
+              return imports, exports
 
           forbidden = {"dxcore.dll", "d3d12.dll", "directml.dll"}
           bundled = {f.lower() for f in os.listdir(pkg_dir) if f.lower().endswith(".dll")}
           targets = [os.path.join(pkg_dir, "rust-jarvis.exe")] + sorted(glob.glob(os.path.join(pkg_dir, "*.dll")))
 
           for target in targets:
-              imps = list_pe_imports(target)
+              imps, _ = parse_pe(target)
               print(f"PE imports for {target}: {imps}")
               bad = [i for i in imps if i.lower() in forbidden]
               if bad:
@@ -197,7 +242,30 @@ jobs:
               ]
               if missing_crt:
                   raise RuntimeError(f"Unbundled CRT/ORT DLL imports in {target}: {missing_crt}")
-          print("PE import audit passed: zero dxcore/d3d12/DirectML dependencies and all CRT/ORT DLLs bundled.")
+
+          gpu_bundled = {f.lower() for f in os.listdir(gpu_dir) if f.lower().endswith(".dll")}
+          required_gpu = {"onnxruntime.dll", "directml.dll", "onnxruntime_providers_shared.dll"}
+          missing_gpu = required_gpu - gpu_bundled
+          if missing_gpu:
+              raise RuntimeError(f"Missing GPU runtime DLLs in ort-gpu/: {sorted(missing_gpu)}")
+
+          all_gpu_visible = bundled | gpu_bundled
+          for target in sorted(glob.glob(os.path.join(gpu_dir, "*.dll"))):
+              imps, _ = parse_pe(target)
+              print(f"PE imports for GPU runtime {target}: {imps}")
+              missing_dep = [
+                  i for i in imps
+                  if i.lower().startswith(("vcruntime", "msvcp", "concrt", "onnxruntime", "directml"))
+                  and i.lower() not in all_gpu_visible
+              ]
+              if missing_dep:
+                  raise RuntimeError(f"Unbundled CRT/ORT/DirectML DLL imports in {target}: {missing_dep}")
+
+          _, ort_gpu_exports = parse_pe(os.path.join(gpu_dir, "onnxruntime.dll"))
+          if "OrtSessionOptionsAppendExecutionProvider_DML" not in ort_gpu_exports:
+              raise RuntimeError("ort-gpu/onnxruntime.dll does not export OrtSessionOptionsAppendExecutionProvider_DML")
+
+          print("PE audit passed: root CPU runtime is LTSC-2019 safe and ort-gpu/ DirectML runtime is verified.")
           '@
           $auditScript | python -
           if ($LASTEXITCODE -ne 0) {

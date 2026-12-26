@@ -1,6 +1,8 @@
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
+pub mod input;
+#[cfg(windows)]
 pub mod window;
 
 /// Geometry of a window's client area relative to its DWM window frame.
@@ -146,6 +148,27 @@ pub mod capture {
 
     pub fn capture_client_print_window(_hwnd_raw: isize) -> Result<RgbImage, String> {
         Err("PrintWindow 仅支持 Windows 平台".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+pub mod input {
+    use crate::models::KeySendMode;
+
+    pub fn is_window_foreground(_hwnd_raw: isize) -> bool {
+        false
+    }
+
+    pub fn send_key_event(
+        _hwnd_raw: isize,
+        _mode: KeySendMode,
+        _vk: u16,
+        _scan: u16,
+        _extended: bool,
+        _key_up: bool,
+        _repeat: bool,
+    ) -> bool {
+        false
     }
 }
 

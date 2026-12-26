@@ -1,4 +1,6 @@
 pub mod alarm;
+pub mod config;
+pub mod key_timer;
 pub mod models;
 pub mod ocr;
 pub mod parser;
@@ -17,8 +19,11 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
 use crate::alarm::{AlarmController, AlarmKind};
+use crate::config::PersistedConfig;
+use crate::key_timer::{KeyTimerEngine, TargetWindowState, Win32KeySender};
 use crate::models::{
-    CaptureModePreference, MonitorState, MonitorStatus, PreviewTarget, RoiConfig, WindowInfo,
+    CaptureModePreference, KeySendMode, KeyTimerRule, KeyTimerState, MonitorState, MonitorStatus,
+    OcrDevice, PreviewTarget, RoiConfig, WindowInfo,
 };
 use crate::ocr::{
     chat_canvas_changed, crop_roi, extract_white_chat_canvas, roi_has_meaningful_change, OcrEngine,
@@ -26,6 +31,7 @@ use crate::ocr::{
 };
 use crate::parser::{ChatTracker, MegaphoneTracker};
 use crate::win32::capture::{capture_client_print_window, WgcSession};
+use crate::win32::input::is_window_foreground;
 use crate::win32::window::{enumerate_visible_windows, query_window_info, start_cursor_picker};
 
 struct MonitorControl {
@@ -36,6 +42,7 @@ struct MonitorControl {
     preview_enabled: bool,
     preview_target: PreviewTarget,
     capture_mode: CaptureModePreference,
+    ocr_device: OcrDevice,
     sound_enabled: bool,
     chat_sound_enabled: bool,
 }
@@ -50,6 +57,7 @@ impl Default for MonitorControl {
             preview_enabled: false,
             preview_target: PreviewTarget::Megaphone,
             capture_mode: CaptureModePreference::Auto,
+            ocr_device: OcrDevice::Cpu,
             sound_enabled: true,
             chat_sound_enabled: true,
         }
@@ -61,15 +69,29 @@ struct AppState {
     snapshot: Mutex<MonitorState>,
     picking: Arc<AtomicBool>,
     alarm: Arc<AlarmController>,
+    key_timer: Mutex<KeyTimerEngine>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let cfg = config::load_config();
+        let control = MonitorControl {
+            ocr_device: cfg.ocr_device,
+            ..MonitorControl::default()
+        };
+        let snapshot = MonitorState {
+            ocr_device: cfg.ocr_device,
+            ..MonitorState::default()
+        };
         Self {
-            control: Mutex::new(MonitorControl::default()),
-            snapshot: Mutex::new(MonitorState::default()),
+            control: Mutex::new(control),
+            snapshot: Mutex::new(snapshot),
             picking: Arc::new(AtomicBool::new(false)),
             alarm: Arc::new(AlarmController::new()),
+            key_timer: Mutex::new(KeyTimerEngine::new(
+                cfg.key_timer_send_mode,
+                cfg.key_timer_rules,
+            )),
         }
     }
 }
@@ -101,6 +123,43 @@ fn emit_snapshot(app: &AppHandle, state: &Arc<AppState>, snapshot: MonitorState)
     };
     if changed {
         let _ = app.emit("monitor-state", snapshot);
+    }
+}
+
+fn persist_app_config(state: &Arc<AppState>) -> Result<(), String> {
+    let ocr_device = state
+        .control
+        .lock()
+        .map(|c| c.ocr_device)
+        .unwrap_or(OcrDevice::Cpu);
+    let (key_timer_send_mode, key_timer_rules) = {
+        let kt = state
+            .key_timer
+            .lock()
+            .map_err(|_| "计时按键状态锁异常".to_string())?;
+        (kt.send_mode(), kt.rules())
+    };
+    config::save_config(&PersistedConfig {
+        ocr_device,
+        key_timer_send_mode,
+        key_timer_rules,
+    })
+}
+
+fn stop_key_timer_and_emit(app: &AppHandle, state: &Arc<AppState>, reason: Option<String>) {
+    let snap_opt = if let Ok(mut kt) = state.key_timer.lock() {
+        if kt.is_running() {
+            let mut sender = Win32KeySender;
+            kt.stop(&mut sender, reason);
+            Some(kt.snapshot(Instant::now()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(snap) = snap_opt {
+        let _ = app.emit("key-timer-state", snap);
     }
 }
 
@@ -142,6 +201,7 @@ fn bind_window(
         ctrl.target_hwnd = Some(hwnd);
         ctrl.target_generation = ctrl.target_generation.wrapping_add(1);
     }
+    stop_key_timer_and_emit(&app, state.inner(), None);
     if let Ok(mut snap) = state.snapshot.lock() {
         snap.window = query_window_info(hwnd);
         snap.megaphone = None;
@@ -161,6 +221,11 @@ fn unbind_window(app: AppHandle, state: State<'_, Arc<AppState>>) {
         ctrl.target_hwnd = None;
         ctrl.target_generation = ctrl.target_generation.wrapping_add(1);
     }
+    stop_key_timer_and_emit(
+        &app,
+        state.inner(),
+        Some("目标窗口已解除绑定，计时按键已停止".to_string()),
+    );
     if let Ok(mut snap) = state.snapshot.lock() {
         snap.window = None;
         snap.megaphone = None;
@@ -279,6 +344,35 @@ fn set_chat_sound_enabled(enabled: bool, app: AppHandle, state: State<'_, Arc<Ap
 }
 
 #[tauri::command]
+fn set_ocr_device(
+    device: OcrDevice,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if device == OcrDevice::Gpu {
+        if let Ok(snap) = state.snapshot.lock() {
+            if snap.engine_ready && !snap.gpu_available {
+                return Err(snap
+                    .gpu_unavailable_reason
+                    .clone()
+                    .unwrap_or_else(|| "当前环境不支持 GPU DirectML 识别".to_string()));
+            }
+        }
+    }
+
+    if let Ok(mut ctrl) = state.control.lock() {
+        ctrl.ocr_device = device;
+    }
+    if let Ok(mut snap) = state.snapshot.lock() {
+        if snap.ocr_device != device {
+            snap.ocr_switching = true;
+            let _ = app.emit("monitor-state", snap.clone());
+        }
+    }
+    persist_app_config(state.inner())
+}
+
+#[tauri::command]
 fn stop_alarm(app: AppHandle, state: State<'_, Arc<AppState>>) {
     state.alarm.stop();
     if let Ok(mut snap) = state.snapshot.lock() {
@@ -286,6 +380,77 @@ fn stop_alarm(app: AppHandle, state: State<'_, Arc<AppState>>) {
         snap.alarm_kind = None;
         let _ = app.emit("monitor-state", snap.clone());
     }
+}
+
+#[tauri::command]
+fn get_key_timer_state(state: State<'_, Arc<AppState>>) -> KeyTimerState {
+    state
+        .key_timer
+        .lock()
+        .map(|kt| kt.snapshot(Instant::now()))
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_key_timer_rules(
+    rules: Vec<KeyTimerRule>,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<KeyTimerState, String> {
+    let snap = {
+        let mut kt = state
+            .key_timer
+            .lock()
+            .map_err(|_| "计时按键状态锁异常".to_string())?;
+        let _ = kt.set_rules(rules)?;
+        kt.snapshot(Instant::now())
+    };
+    persist_app_config(state.inner())?;
+    let _ = app.emit("key-timer-state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_key_timer_send_mode(
+    mode: KeySendMode,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<KeyTimerState, String> {
+    let snap = {
+        let mut kt = state
+            .key_timer
+            .lock()
+            .map_err(|_| "计时按键状态锁异常".to_string())?;
+        kt.set_send_mode(mode)?;
+        kt.snapshot(Instant::now())
+    };
+    persist_app_config(state.inner())?;
+    let _ = app.emit("key-timer-state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_key_timer_running(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<KeyTimerState, String> {
+    let target_hwnd = state.control.lock().ok().and_then(|c| c.target_hwnd);
+    let snap = {
+        let mut kt = state
+            .key_timer
+            .lock()
+            .map_err(|_| "计时按键状态锁异常".to_string())?;
+        if enabled {
+            kt.start(target_hwnd)?;
+        } else {
+            let mut sender = Win32KeySender;
+            kt.stop(&mut sender, None);
+        }
+        kt.snapshot(Instant::now())
+    };
+    let _ = app.emit("key-timer-state", snap.clone());
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -331,6 +496,7 @@ fn start_window_pick(
                 ctrl.target_hwnd = Some(target_hwnd);
                 ctrl.target_generation = ctrl.target_generation.wrapping_add(1);
             }
+            stop_key_timer_and_emit(&app_complete, &shared_state, None);
             if let Ok(mut snap) = shared_state.snapshot.lock() {
                 snap.window = query_window_info(target_hwnd);
                 snap.megaphone = None;
@@ -500,15 +666,30 @@ impl ChatOcrCache {
 
 fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
     std::thread::spawn(move || {
+        let initial_device = state
+            .control
+            .lock()
+            .map(|c| c.ocr_device)
+            .unwrap_or(OcrDevice::Cpu);
+
         let mut init_snap = state.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
         init_snap.status = MonitorStatus::LoadingEngine;
+        init_snap.ocr_device = initial_device;
         emit_snapshot(&app, &state, init_snap);
 
         let mut engine: Option<OcrEngine> = None;
         let mut engine_error: Option<String> = None;
+        let mut ocr_switch_notice: Option<String> = None;
 
-        match std::panic::catch_unwind(OcrEngine::new) {
-            Ok(Ok(e)) => {
+        match std::panic::catch_unwind(|| OcrEngine::new_with_fallback(initial_device)) {
+            Ok(Ok((e, fallback_notice))) => {
+                if fallback_notice.is_some() {
+                    if let Ok(mut ctrl) = state.control.lock() {
+                        ctrl.ocr_device = e.device();
+                    }
+                    let _ = persist_app_config(&state);
+                    ocr_switch_notice = fallback_notice;
+                }
                 engine = Some(e);
             }
             Ok(Err(err)) => {
@@ -554,6 +735,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 preview_enabled,
                 preview_target,
                 capture_mode,
+                desired_ocr_device,
                 sound_enabled,
                 chat_sound_enabled,
             ) = {
@@ -566,6 +748,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                     ctrl.preview_enabled,
                     ctrl.preview_target,
                     ctrl.capture_mode,
+                    ctrl.ocr_device,
                     ctrl.sound_enabled,
                     ctrl.chat_sound_enabled,
                 )
@@ -578,6 +761,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 if target_hwnd != active_hwnd {
                     tracker.clear();
                     chat_tracker.clear();
+                    ocr_switch_notice = None;
                 }
                 wgc_failed_for_gen = false;
                 wgc_retry_after = None;
@@ -593,12 +777,73 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 preview_cache = None;
             }
 
+            if let Some(eng) = engine.as_mut() {
+                if desired_ocr_device != eng.device() {
+                    let mut switching_snap =
+                        state.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
+                    switching_snap.ocr_switching = true;
+                    emit_snapshot(&app, &state, switching_snap);
+
+                    let switch_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        eng.switch_device(desired_ocr_device)
+                    }));
+                    match switch_res {
+                        Ok(Ok(())) => {
+                            mega_cache.reset();
+                            chat_cache.reset();
+                            last_ocr_ms = 0;
+                            ocr_switch_notice = None;
+                            let _ = persist_app_config(&state);
+                        }
+                        Ok(Err(err)) => {
+                            if let Ok(mut ctrl) = state.control.lock() {
+                                ctrl.ocr_device = eng.device();
+                            }
+                            let _ = persist_app_config(&state);
+                            ocr_switch_notice = Some(err);
+                        }
+                        Err(payload) => {
+                            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                (*s).to_string()
+                            } else if let Some(s) = payload.downcast_ref::<String>() {
+                                s.clone()
+                            } else {
+                                "未知底层崩溃".to_string()
+                            };
+                            if let Ok(mut ctrl) = state.control.lock() {
+                                ctrl.ocr_device = eng.device();
+                            }
+                            let _ = persist_app_config(&state);
+                            ocr_switch_notice = Some(format!("切换识别引擎异常 ({msg})，已保留当前引擎"));
+                        }
+                    }
+                }
+            }
+
             mega_cache.sync_cfg(roi);
             chat_cache.sync_cfg(chat_roi);
+
+            let (ocr_device, gpu_available, gpu_unavailable_reason, ocr_provider) =
+                if let Some(eng) = &engine {
+                    let rt = eng.runtime_info();
+                    (
+                        eng.device(),
+                        rt.gpu_available,
+                        rt.gpu_unavailable_reason.clone(),
+                        eng.provider_label().to_string(),
+                    )
+                } else {
+                    (desired_ocr_device, false, None, String::new())
+                };
 
             let mut snap = MonitorState {
                 engine_ready: engine.is_some(),
                 engine_error: engine_error.clone(),
+                ocr_device,
+                ocr_switching: false,
+                gpu_available,
+                gpu_unavailable_reason,
+                ocr_provider,
                 roi,
                 chat_roi,
                 preview_enabled,
@@ -608,6 +853,7 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
                 chat_sound_enabled,
                 alarm_ringing: state.alarm.is_ringing(),
                 alarm_kind: state.alarm.active_kind().map(|k| k.as_str().to_string()),
+                last_error: ocr_switch_notice.clone(),
                 ..Default::default()
             };
 
@@ -908,6 +1154,80 @@ fn spawn_monitor_worker(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
+fn spawn_key_timer_worker(app: AppHandle, state: Arc<AppState>) {
+    std::thread::spawn(move || {
+        let mut last_emitted: Option<KeyTimerState> = None;
+        let mut last_emit_at = Instant::now();
+
+        loop {
+            let target_hwnd = state.control.lock().ok().and_then(|c| c.target_hwnd);
+
+            let (running, send_mode) = match state.key_timer.lock() {
+                Ok(kt) => (kt.is_running(), kt.send_mode()),
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            };
+
+            if !running {
+                last_emitted = None;
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+
+            let win_state = match target_hwnd {
+                None => TargetWindowState::Unbound,
+                Some(hwnd) => match query_window_info(hwnd) {
+                    None => TargetWindowState::Closed,
+                    Some(info) if info.is_minimized => TargetWindowState::Minimized,
+                    Some(_) => {
+                        if send_mode == KeySendMode::Foreground && !is_window_foreground(hwnd) {
+                            TargetWindowState::NotForeground
+                        } else {
+                            TargetWindowState::Ready(hwnd)
+                        }
+                    }
+                },
+            };
+
+            let now = Instant::now();
+            let snap = {
+                let Ok(mut kt) = state.key_timer.lock() else {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
+                let mut sender = Win32KeySender;
+                kt.tick(now, win_state, &mut sender);
+                kt.snapshot(now)
+            };
+
+            let structural_change = last_emitted.as_ref().is_none_or(|prev| {
+                prev.running != snap.running
+                    || prev.pause_reason != snap.pause_reason
+                    || prev.last_error != snap.last_error
+                    || prev.statuses.len() != snap.statuses.len()
+                    || prev
+                        .statuses
+                        .iter()
+                        .zip(snap.statuses.iter())
+                        .any(|(a, b)| a.phase != b.phase || a.label != b.label)
+            });
+
+            if structural_change || last_emit_at.elapsed() >= Duration::from_millis(120) {
+                let changed = last_emitted.as_ref() != Some(&snap);
+                if changed {
+                    last_emitted = Some(snap.clone());
+                    last_emit_at = Instant::now();
+                    let _ = app.emit("key-timer-state", snap);
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let shared_state = Arc::new(AppState::default());
@@ -951,6 +1271,10 @@ pub fn run() {
                     "quit" => {
                         let st = app.state::<Arc<AppState>>();
                         st.alarm.stop();
+                        if let Ok(mut kt) = st.key_timer.lock() {
+                            let mut sender = Win32KeySender;
+                            kt.stop(&mut sender, None);
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -982,7 +1306,8 @@ pub fn run() {
 
             let handle = app.handle().clone();
             let worker_state = app.state::<Arc<AppState>>().inner().clone();
-            spawn_monitor_worker(handle, worker_state);
+            spawn_monitor_worker(handle.clone(), worker_state.clone());
+            spawn_key_timer_worker(handle, worker_state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -995,10 +1320,15 @@ pub fn run() {
             set_preview_enabled,
             set_preview_target,
             set_capture_mode,
+            set_ocr_device,
             set_sound_enabled,
             set_chat_sound_enabled,
             stop_alarm,
             start_window_pick,
+            get_key_timer_state,
+            save_key_timer_rules,
+            set_key_timer_send_mode,
+            set_key_timer_running,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
