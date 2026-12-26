@@ -1,6 +1,8 @@
+//! 前后端共享的数据模型定义，所有序列化的字段均采用 `camelCase` 与 TypeScript 侧对齐。
+
 use serde::{Deserialize, Serialize};
 
-/// Information about a bound or candidate target window.
+/// 目标窗口的基本信息、客户区/窗口区尺寸与 DPI 缩放状态。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowInfo {
@@ -17,7 +19,7 @@ pub struct WindowInfo {
     pub is_valid: bool,
 }
 
-/// Parsed megaphone message extracted from the game banner.
+/// 从地图喇叭横幅中识别并解析出的单条消息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MegaphoneMessage {
@@ -27,7 +29,7 @@ pub struct MegaphoneMessage {
     pub confidence: f32,
 }
 
-/// Normalized client-area ROI ratios in [0.0, 1.0].
+/// 以目标窗口客户区宽高为基准的归一化 ROI 裁剪区域（取值范围 `[0.0, 1.0]`）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoiConfig {
@@ -49,7 +51,7 @@ impl Default for RoiConfig {
 }
 
 impl RoiConfig {
-    /// Default ROI targeting the bottom-left game chat channel box (excluding scrollbar and input bar).
+    /// 左下角聊天频道区域的默认 ROI（已避开滚动条与底部输入框）。
     pub fn default_chat() -> Self {
         Self {
             x_ratio: 0.0,
@@ -59,7 +61,7 @@ impl RoiConfig {
         }
     }
 
-    /// Clamps ROI ratios to safe non-empty ranges inside the client image.
+    /// 将 ROI 比例钳制在安全且非空的边界内，避免裁剪出 0 像素图像或越界。
     pub fn clamped(self) -> Self {
         let x = self.x_ratio.clamp(0.0, 0.90);
         let y = self.y_ratio.clamp(0.0, 0.90);
@@ -74,7 +76,7 @@ impl RoiConfig {
     }
 }
 
-/// Single chat line recognized from the bottom-left chat box.
+/// 从左下角聊天框提取的单条聊天记录。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
@@ -84,7 +86,7 @@ pub struct ChatMessage {
     pub text: String,
 }
 
-/// Which ROI region is currently selected in the debug preview/slider controls.
+/// 调试抽屉当前正在预览和调整滑块的 ROI 目标区域。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewTarget {
@@ -93,7 +95,7 @@ pub enum PreviewTarget {
     Chat,
 }
 
-/// User preference for Windows screen capture backend.
+/// 画面采集后端偏好设置。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureModePreference {
@@ -102,7 +104,7 @@ pub enum CaptureModePreference {
     PrintWindow,
 }
 
-/// Current monitor lifecycle status displayed by the UI.
+/// 监控管线整体运行状态（驱动顶部状态胶囊与提示文案）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorStatus {
@@ -115,7 +117,7 @@ pub enum MonitorStatus {
     Error,
 }
 
-/// Which OCR compute device is selected.
+/// OCR 推理硬件计算设备选项。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OcrDevice {
@@ -125,6 +127,7 @@ pub enum OcrDevice {
 }
 
 impl OcrDevice {
+    /// 返回简短的设备名称标签。
     pub fn as_label(self) -> &'static str {
         match self {
             Self::Cpu => "CPU",
@@ -133,7 +136,7 @@ impl OcrDevice {
     }
 }
 
-/// Full UI snapshot emitted from Rust to the H5 frontend.
+/// 后端通过 `monitor-state` 事件向前端推送的完整监控状态快照。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorState {
@@ -145,6 +148,8 @@ pub struct MonitorState {
     pub gpu_available: bool,
     pub gpu_unavailable_reason: Option<String>,
     pub ocr_provider: String,
+    /// 短暂的 OCR 引擎切换/自动降级通知，过期后自动清空，不长期占用 `last_error`。
+    pub ocr_notice: Option<String>,
     pub window: Option<WindowInfo>,
     pub megaphone: Option<MegaphoneMessage>,
     pub capture_backend: String,
@@ -175,6 +180,7 @@ impl Default for MonitorState {
             gpu_available: false,
             gpu_unavailable_reason: None,
             ocr_provider: String::new(),
+            ocr_notice: None,
             window: None,
             megaphone: None,
             capture_backend: String::new(),
@@ -196,7 +202,7 @@ impl Default for MonitorState {
     }
 }
 
-/// Lightweight window preview emitted while dragging the crosshair picker.
+/// 拖动准星拾取器过程中实时悬浮预览的窗口摘要。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PickerHoverInfo {
@@ -207,7 +213,7 @@ pub struct PickerHoverInfo {
     pub client_height: u32,
 }
 
-/// Keyboard injection backend for timed key presses.
+/// 计时按键的键位发送方式：前台（`SendInput` 硬件扫描码）或后台（`PostMessageW`）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KeySendMode {
@@ -216,7 +222,7 @@ pub enum KeySendMode {
     Background,
 }
 
-/// Single user-configured timed key rule.
+/// 单条用户配置的计时按键规则。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyTimerRule {
@@ -231,7 +237,7 @@ pub struct KeyTimerRule {
     pub duration_secs: f64,
 }
 
-/// Live runtime phase of a timed key rule.
+/// 单条规则在调度周期内的实时阶段。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyTimerPhase {
@@ -244,7 +250,7 @@ pub enum KeyTimerPhase {
     Paused,
 }
 
-/// Live countdown/status snapshot for one row in the timed-key table.
+/// 计时按键表格中每一行的倒计时与状态徽标快照。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyTimerRowStatus {
@@ -255,7 +261,7 @@ pub struct KeyTimerRowStatus {
     pub label: String,
 }
 
-/// Full snapshot of the timed-key scheduler emitted via `key-timer-state`.
+/// 计时按键引擎通过 `key-timer-state` 事件推送的完整状态快照。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyTimerState {

@@ -1,3 +1,5 @@
+//! Windows DirectML GPU OCR 推理后端（兼容 NVIDIA / AMD / Intel 显卡）。
+
 use image::RgbImage;
 use ort::execution_providers::DirectMLExecutionProvider;
 use ort::session::builder::GraphOptimizationLevel;
@@ -8,7 +10,7 @@ use crate::ocr::runtime::{ModelPaths, OcrRuntimeInfo};
 use crate::ocr::{run_ocr_lite, OcrBackend};
 use crate::parser::DetectedBlock;
 
-/// Dedicated Windows DirectML GPU inference backend supporting NVIDIA, AMD, and Intel GPUs.
+/// 基于 DirectML 的专用 GPU 推理引擎。
 pub struct GpuOcrBackend {
     lite: OcrLite,
 }
@@ -28,7 +30,7 @@ impl GpuOcrBackend {
             &models.cls.to_string_lossy(),
             &models.rec.to_string_lossy(),
             |builder| {
-                // DirectML requires disabling memory pattern and parallel execution for dynamic OCR shapes.
+                // DirectML 要求关闭内存模式复用与算子并行，以适配 OCR 动态变化的图像尺寸输入。
                 builder
                     .with_execution_providers([
                         DirectMLExecutionProvider::default()
@@ -45,7 +47,8 @@ impl GpuOcrBackend {
         )
         .map_err(|e| format!("初始化 GPU (DirectML) OCR 模型失败: {e}"))?;
 
-        // Smoke-check inference once so driver/DX12 issues are caught immediately on switch.
+        // 先做一次基础推理自检以提前暴露初始化/驱动问题；注意全黑图像仅触发 det 阶段，
+        // 若后续实际文字触发 rec 阶段发生 DX12/驱动报错，workers.rs 会在连续失败时自动回退至 CPU。
         let warmup = RgbImage::new(64, 64);
         run_ocr_lite(&mut lite, &warmup, "GPU (DirectML) OCR 自检失败")?;
 

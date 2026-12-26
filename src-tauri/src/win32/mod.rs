@@ -159,6 +159,10 @@ pub mod input {
         false
     }
 
+    pub fn is_vk_pressed(_vk: u16) -> bool {
+        false
+    }
+
     pub fn send_key_event(
         _hwnd_raw: isize,
         _mode: KeySendMode,

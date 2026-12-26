@@ -1,3 +1,8 @@
+/**
+ * @fileoverview 浏览器 KeyboardEvent.code 到 Windows 虚拟键码（VK）与硬件扫描码（Scan Code）的映射表。
+ */
+
+/** Windows 键盘事件注入所需的完整键位描述。 */
 export interface KeyDescriptor {
   keyLabel: string;
   vkCode: number;

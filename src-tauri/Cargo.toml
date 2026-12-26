@@ -34,3 +34,12 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# 性能与体积优化配置：保持默认 panic = "unwind" 以确保 workers.rs 中的 catch_unwind
+# 能够安全隔离 ONNX Runtime / DirectML 底层异常。
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+

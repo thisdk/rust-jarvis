@@ -1,3 +1,11 @@
+//! 计时按键纯状态机调度引擎：负责间隔倒计时、启停、首次触发错峰、持续按住与防卡键释放。
+//!
+//! 关键安全机制：
+//! - 间隔/持续数值设置安全上限并用 `checked_add` 防止极值溢出导致线程池 panic；
+//! - 前台模式从非前台切回游戏时提供 `300ms` 稳定缓冲期并避开物理 `Alt`/`Ctrl`/`Shift`/`Win`，
+//!   避免 `Alt+Tab` 切窗瞬间误触成 `Alt+F4` 或 `Alt+Space`；
+//! - 按物理键帽 / 逻辑 VK 维护抬起引用计数，避免同一按键的多条规则互相提前释放 `KeyUp`。
+
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -8,10 +16,15 @@ use crate::models::{
 const DEFAULT_TAP_MS: u64 = 50;
 const MIN_PRESS_MS: u64 = 40;
 const MIN_INTERVAL_MS: u64 = 100;
+pub const MAX_INTERVAL_SECS: f64 = 86_400.0;
+pub const MAX_DURATION_SECS: f64 = 3_600.0;
+const MAX_INTERVAL_MS: u64 = 86_400_000;
+const MAX_DURATION_MS: u64 = 3_600_000;
 const STAGGER_GAP_MS: u64 = 90;
 const BG_HOLD_REPEAT_MS: u64 = 100;
+const FOREGROUND_SETTLE_MS: u64 = 300;
 
-/// Abstracts keyboard event dispatch so scheduler logic can be thoroughly unit-tested off-Windows.
+/// 抽象键盘注入接口，便于在非 Windows 环境进行纯状态机单元测试。
 pub trait KeySender {
     #[allow(clippy::too_many_arguments)]
     fn send_key(
@@ -24,9 +37,14 @@ pub trait KeySender {
         key_up: bool,
         repeat: bool,
     ) -> bool;
+
+    /// 检测指定虚拟键当前是否被用户物理按住（用于前台模式避开 `Alt`/`Ctrl`/`Shift`/`Win` 组合误触）。
+    fn is_physical_modifier_held(&self, _vk: u16) -> bool {
+        false
+    }
 }
 
-/// Production keyboard sender backed by Win32 `SendInput` / `PostMessageW`.
+/// 生产环境键盘发送器，底层委托给 Win32 `SendInput` / `PostMessageW`。
 pub struct Win32KeySender;
 
 impl KeySender for Win32KeySender {
@@ -42,9 +60,13 @@ impl KeySender for Win32KeySender {
     ) -> bool {
         crate::win32::input::send_key_event(hwnd, mode, vk, scan, extended, key_up, repeat)
     }
+
+    fn is_physical_modifier_held(&self, vk: u16) -> bool {
+        crate::win32::input::is_vk_pressed(vk)
+    }
 }
 
-/// Current eligibility of the bound target window on each scheduler tick.
+/// 每个调度周期检测到的绑定目标窗口可用性状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetWindowState {
     Unbound,
@@ -83,6 +105,34 @@ struct RuleRuntime {
     pressed_mode: Option<KeySendMode>,
 }
 
+fn add_millis_safe(base: Instant, ms: u64) -> Instant {
+    base.checked_add(Duration::from_millis(ms)).unwrap_or(base)
+}
+
+fn logical_vk(mode: KeySendMode, vk: u16) -> u16 {
+    if mode == KeySendMode::Background {
+        match vk {
+            0xA0 | 0xA1 => 0x10,
+            0xA2 | 0xA3 => 0x11,
+            0xA4 | 0xA5 => 0x12,
+            other => other,
+        }
+    } else {
+        vk
+    }
+}
+
+fn modifier_group(vk: u16) -> Option<u16> {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => Some(0x10), // Shift
+        0x11 | 0xA2 | 0xA3 => Some(0x11), // Ctrl
+        0x12 | 0xA4 | 0xA5 => Some(0x12), // Alt
+        0x5B => Some(0x5B),               // LWin
+        0x5C => Some(0x5C),               // RWin
+        _ => None,
+    }
+}
+
 fn is_rule_runnable(rule: &KeyTimerRule) -> bool {
     rule.enabled
         && rule.vk_code != 0
@@ -91,18 +141,20 @@ fn is_rule_runnable(rule: &KeyTimerRule) -> bool {
 }
 
 fn interval_ms(rule: &KeyTimerRule) -> u64 {
-    if !rule.interval_secs.is_finite() {
+    if !rule.interval_secs.is_finite() || rule.interval_secs <= 0.0 {
         return MIN_INTERVAL_MS;
     }
-    ((rule.interval_secs * 1000.0).round() as u64).max(MIN_INTERVAL_MS)
+    let clamped = rule.interval_secs.min(MAX_INTERVAL_SECS);
+    ((clamped * 1000.0).round() as u64).clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
 }
 
 fn hold_duration_ms(rule: &KeyTimerRule) -> (u64, bool) {
     if !rule.duration_secs.is_finite() || rule.duration_secs <= 0.0 {
         (DEFAULT_TAP_MS, true)
     } else {
-        let ms = (rule.duration_secs * 1000.0).round() as u64;
-        (ms.max(MIN_PRESS_MS), false)
+        let clamped = rule.duration_secs.min(MAX_DURATION_SECS);
+        let ms = ((clamped * 1000.0).round() as u64).clamp(MIN_PRESS_MS, MAX_DURATION_MS);
+        (ms, false)
     }
 }
 
@@ -124,12 +176,14 @@ fn normalize_rules(raw: Vec<KeyTimerRule>) -> Vec<KeyTimerRule> {
         if !rule.interval_secs.is_finite() || rule.interval_secs < 0.0 {
             rule.interval_secs = 0.0;
         } else {
-            rule.interval_secs = (rule.interval_secs * 1000.0).round() / 1000.0;
+            let clamped = rule.interval_secs.min(MAX_INTERVAL_SECS);
+            rule.interval_secs = (clamped * 1000.0).round() / 1000.0;
         }
         if !rule.duration_secs.is_finite() || rule.duration_secs < 0.0 {
             rule.duration_secs = 0.0;
         } else {
-            rule.duration_secs = (rule.duration_secs * 1000.0).round() / 1000.0;
+            let clamped = rule.duration_secs.min(MAX_DURATION_SECS);
+            rule.duration_secs = (clamped * 1000.0).round() / 1000.0;
         }
         out.push(rule);
     }
@@ -147,8 +201,7 @@ fn format_countdown(ms: u64) -> String {
     }
 }
 
-/// Pure state-machine scheduler for timed key presses with foreground/background dispatch,
-/// immediate initial trigger, multi-key stagger, and anti-stuck-key cleanup.
+/// 计时按键纯状态机调度器。
 #[derive(Debug)]
 pub struct KeyTimerEngine {
     running: bool,
@@ -156,6 +209,8 @@ pub struct KeyTimerEngine {
     entries: Vec<RuleRuntime>,
     active_hwnd: Option<isize>,
     last_key_down_at: Option<Instant>,
+    was_paused: bool,
+    foreground_settle_until: Option<Instant>,
     pause_reason: Option<String>,
     last_error: Option<String>,
 }
@@ -185,6 +240,8 @@ impl KeyTimerEngine {
             entries,
             active_hwnd: None,
             last_key_down_at: None,
+            was_paused: false,
+            foreground_settle_until: None,
             pause_reason: None,
             last_error: None,
         }
@@ -200,6 +257,11 @@ impl KeyTimerEngine {
 
     pub fn rules(&self) -> Vec<KeyTimerRule> {
         self.entries.iter().map(|e| e.rule.clone()).collect()
+    }
+
+    /// 写入非致命状态提示（例如配置文件保存回退警告），保留当前运行数据。
+    pub fn set_last_error(&mut self, err: Option<String>) {
+        self.last_error = err;
     }
 
     pub fn set_rules(&mut self, rules: Vec<KeyTimerRule>) -> Result<Vec<KeyTimerRule>, String> {
@@ -247,6 +309,8 @@ impl KeyTimerEngine {
         self.running = true;
         self.active_hwnd = target_hwnd;
         self.last_key_down_at = None;
+        self.was_paused = false;
+        self.foreground_settle_until = None;
         self.pause_reason = None;
         self.last_error = None;
 
@@ -267,6 +331,8 @@ impl KeyTimerEngine {
         self.running = false;
         self.active_hwnd = None;
         self.last_key_down_at = None;
+        self.was_paused = false;
+        self.foreground_settle_until = None;
         self.pause_reason = None;
         self.last_error = error;
 
@@ -286,19 +352,50 @@ impl KeyTimerEngine {
             }
             return;
         };
+        let mut released_keys: HashSet<(u8, u16)> = HashSet::new();
         for entry in &mut self.entries {
             if let Some(mode) = entry.pressed_mode.take() {
-                sender.send_key(
-                    hwnd,
-                    mode,
-                    entry.rule.vk_code,
-                    entry.rule.scan_code,
-                    entry.rule.extended,
-                    true,
-                    false,
-                );
+                let mode_tag = match mode {
+                    KeySendMode::Foreground => 0u8,
+                    KeySendMode::Background => 1u8,
+                };
+                // 同一 (模式, 逻辑键) 若被多条规则同时按住，仅发送一次 KeyUp，防止重复抬键。
+                let key_id = (mode_tag, logical_vk(mode, entry.rule.vk_code));
+                if released_keys.insert(key_id) {
+                    sender.send_key(
+                        hwnd,
+                        mode,
+                        entry.rule.vk_code,
+                        entry.rule.scan_code,
+                        entry.rule.extended,
+                        true,
+                        false,
+                    );
+                }
             }
         }
+    }
+
+    /// 前台模式下检查是否有用户物理按住的修饰键（Alt/Ctrl/Shift/Win），
+    /// 若存在且既不是候选规则自身、也不是本调度器正在按住的键，则推迟发送以避免合成组合热键。
+    fn has_interfering_physical_modifier(&self, candidate_vk: u16, sender: &dyn KeySender) -> bool {
+        if self.send_mode != KeySendMode::Foreground {
+            return false;
+        }
+        let own_group = modifier_group(candidate_vk);
+        for mod_vk in [0x12u16, 0x11, 0x10, 0x5B, 0x5C] {
+            if own_group == Some(mod_vk) {
+                continue;
+            }
+            let engine_holding = self.entries.iter().any(|e| {
+                e.pressed_mode == Some(KeySendMode::Foreground)
+                    && modifier_group(e.rule.vk_code) == Some(mod_vk)
+            });
+            if !engine_holding && sender.is_physical_modifier_held(mod_vk) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn tick(
@@ -325,6 +422,8 @@ impl KeyTimerEngine {
                     "目标窗口已最小化"
                 };
                 self.pause_reason = Some(reason.to_string());
+                self.was_paused = true;
+                self.foreground_settle_until = None;
                 self.release_all_pressed(sender);
 
                 for entry in &mut self.entries {
@@ -365,7 +464,16 @@ impl KeyTimerEngine {
                 self.active_hwnd = Some(hwnd);
                 self.pause_reason = None;
 
-                // 1. Resume paused entries
+                if self.was_paused {
+                    self.was_paused = false;
+                    // 前台模式从非前台（如 Alt+Tab）切回游戏时等待 300ms 稳定期，避开未松开的 Alt。
+                    if self.send_mode == KeySendMode::Foreground {
+                        self.foreground_settle_until =
+                            Some(add_millis_safe(now, FOREGROUND_SETTLE_MS));
+                    }
+                }
+
+                // 1. 恢复之前因切出前台或最小化而暂停的规则
                 for entry in &mut self.entries {
                     if let RuntimePhase::Paused {
                         was_pending_immediate,
@@ -377,43 +485,50 @@ impl KeyTimerEngine {
                             RuntimePhase::PendingImmediate
                         } else if let Some(rem) = saved_remaining_ms {
                             RuntimePhase::Countdown {
-                                next_fire_at: now + Duration::from_millis(rem),
+                                next_fire_at: add_millis_safe(now, rem),
                                 total_ms,
                             }
                         } else {
                             let iv = interval_ms(&entry.rule);
                             RuntimePhase::Countdown {
-                                next_fire_at: now + Duration::from_millis(iv),
+                                next_fire_at: add_millis_safe(now, iv),
                                 total_ms: iv,
                             }
                         };
                     }
                 }
 
-                // 2. Complete finished holds or emit background key repeat
-                for entry in &mut self.entries {
+                // 2. 结束已到期的按住状态（带同键引用计数保护），或发送后台长按重复脉冲
+                for i in 0..self.entries.len() {
                     if let RuntimePhase::Holding {
                         release_at,
                         is_tap,
                         last_repeat_at,
                         ..
-                    } = entry.phase
+                    } = self.entries[i].phase
                     {
                         if now >= release_at {
-                            if let Some(mode) = entry.pressed_mode.take() {
-                                sender.send_key(
-                                    hwnd,
-                                    mode,
-                                    entry.rule.vk_code,
-                                    entry.rule.scan_code,
-                                    entry.rule.extended,
-                                    true,
-                                    false,
-                                );
+                            if let Some(mode) = self.entries[i].pressed_mode.take() {
+                                let vk_code = self.entries[i].rule.vk_code;
+                                let scan_code = self.entries[i].rule.scan_code;
+                                let extended = self.entries[i].rule.extended;
+                                let target_vk = logical_vk(mode, vk_code);
+                                // 仅当没有其他仍在按住的规则复用同一按键时才发送 KeyUp。
+                                let still_held =
+                                    self.entries.iter().enumerate().any(|(j, other)| {
+                                        j != i
+                                            && other.pressed_mode == Some(mode)
+                                            && logical_vk(mode, other.rule.vk_code) == target_vk
+                                    });
+                                if !still_held {
+                                    sender.send_key(
+                                        hwnd, mode, vk_code, scan_code, extended, true, false,
+                                    );
+                                }
                             }
-                            let iv = interval_ms(&entry.rule);
-                            entry.phase = RuntimePhase::Countdown {
-                                next_fire_at: now + Duration::from_millis(iv),
+                            let iv = interval_ms(&self.entries[i].rule);
+                            self.entries[i].phase = RuntimePhase::Countdown {
+                                next_fire_at: add_millis_safe(now, iv),
                                 total_ms: iv,
                             };
                         } else if !is_tap
@@ -421,19 +536,22 @@ impl KeyTimerEngine {
                             && now.saturating_duration_since(last_repeat_at)
                                 >= Duration::from_millis(BG_HOLD_REPEAT_MS)
                         {
+                            let vk_code = self.entries[i].rule.vk_code;
+                            let scan_code = self.entries[i].rule.scan_code;
+                            let extended = self.entries[i].rule.extended;
                             if sender.send_key(
                                 hwnd,
                                 KeySendMode::Background,
-                                entry.rule.vk_code,
-                                entry.rule.scan_code,
-                                entry.rule.extended,
+                                vk_code,
+                                scan_code,
+                                extended,
                                 false,
                                 true,
                             ) {
                                 if let RuntimePhase::Holding {
                                     last_repeat_at: ref mut rep_ts,
                                     ..
-                                } = entry.phase
+                                } = self.entries[i].phase
                                 {
                                     *rep_ts = now;
                                 }
@@ -442,25 +560,36 @@ impl KeyTimerEngine {
                     }
                 }
 
-                // 3. Fire at most one due entry per tick with >= STAGGER_GAP_MS separation
+                // 3. 每个调度周期最多触发一条到期规则（保持 >= STAGGER_GAP_MS 错峰间隔与切窗安全校验）
+                let settle_ready = self.foreground_settle_until.is_none_or(|t| now >= t);
                 let stagger_ok = self.last_key_down_at.is_none_or(|t| {
                     now.saturating_duration_since(t) >= Duration::from_millis(STAGGER_GAP_MS)
                 });
-                if stagger_ok {
+                if settle_ready && stagger_ok {
+                    self.foreground_settle_until = None;
                     let due_idx = self
                         .entries
                         .iter()
                         .enumerate()
-                        .filter_map(|(idx, e)| match e.phase {
-                            RuntimePhase::PendingImmediate => Some((idx, 0u8, now)),
-                            RuntimePhase::Countdown { next_fire_at, .. }
-                                if now >= next_fire_at =>
-                            {
-                                Some((idx, 1u8, next_fire_at))
+                        .filter_map(|(idx, e)| {
+                            if self.has_interfering_physical_modifier(e.rule.vk_code, sender) {
+                                return None;
                             }
-                            _ => None,
+                            match e.phase {
+                                RuntimePhase::PendingImmediate => Some((idx, 0u8, now)),
+                                RuntimePhase::Countdown { next_fire_at, .. }
+                                    if now >= next_fire_at =>
+                                {
+                                    Some((idx, 1u8, next_fire_at))
+                                }
+                                _ => None,
+                            }
                         })
-                        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.0.cmp(&b.0)))
+                        .min_by(|a, b| {
+                            a.1.cmp(&b.1)
+                                .then_with(|| a.2.cmp(&b.2))
+                                .then_with(|| a.0.cmp(&b.0))
+                        })
                         .map(|(idx, _, _)| idx);
 
                     if let Some(idx) = due_idx {
@@ -478,7 +607,7 @@ impl KeyTimerEngine {
                             self.last_key_down_at = Some(now);
                             let (hold_ms, is_tap) = hold_duration_ms(&entry.rule);
                             entry.phase = RuntimePhase::Holding {
-                                release_at: now + Duration::from_millis(hold_ms),
+                                release_at: add_millis_safe(now, hold_ms),
                                 total_ms: hold_ms,
                                 is_tap,
                                 last_repeat_at: now,
@@ -609,6 +738,7 @@ mod tests {
     #[derive(Default)]
     struct MockKeySender {
         events: Vec<(isize, KeySendMode, u16, bool, bool)>,
+        held_modifiers: HashSet<u16>,
     }
 
     impl KeySender for MockKeySender {
@@ -624,6 +754,10 @@ mod tests {
         ) -> bool {
             self.events.push((hwnd, mode, vk, key_up, repeat));
             true
+        }
+
+        fn is_physical_modifier_held(&self, vk: u16) -> bool {
+            self.held_modifiers.contains(&vk)
         }
     }
 
@@ -719,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_waits_to_fire_and_releases_held_keys_on_focus_loss_or_close() {
+    fn foreground_waits_settle_period_and_releases_held_keys_on_focus_loss_or_close() {
         let t0 = Instant::now();
         let mut sender = MockKeySender::default();
         let mut engine = KeyTimerEngine::new(
@@ -728,31 +862,134 @@ mod tests {
         );
         engine.start(Some(77)).unwrap();
 
-        // Game not in foreground at startup -> paused as WaitingTrigger without sending key
+        // 启动时游戏未在前台 -> 进入暂停等待前台，不发送任何按键
         engine.tick(t0, TargetWindowState::NotForeground, &mut sender);
         assert!(sender.events.is_empty());
         let s1 = engine.snapshot(t0);
         assert_eq!(s1.statuses[0].phase, KeyTimerPhase::Paused);
         assert_eq!(s1.statuses[0].label, "待前台");
 
-        // Switch into foreground -> fires immediately!
+        // 切入前台瞬间（0ms）需等待 300ms 切窗稳定期（防止误触 Alt+F4）
         let t1 = t0 + Duration::from_millis(500);
         engine.tick(t1, TargetWindowState::Ready(77), &mut sender);
+        assert!(sender.events.is_empty());
+
+        let t_before_settle = t1 + Duration::from_millis(250);
+        engine.tick(t_before_settle, TargetWindowState::Ready(77), &mut sender);
+        assert!(sender.events.is_empty());
+
+        // 满 300ms 后安全发送 KeyDown
+        let t_settled = t1 + Duration::from_millis(300);
+        engine.tick(t_settled, TargetWindowState::Ready(77), &mut sender);
         assert_eq!(
             sender.events,
             vec![(77, KeySendMode::Foreground, 0x70, false, false)]
         );
 
-        // Alt-tab out mid-hold -> immediately sends KeyUp to prevent stuck key
-        let t2 = t1 + Duration::from_millis(200);
+        // 按住途中 Alt+Tab 切出 -> 立即发送 KeyUp 防卡键
+        let t2 = t_settled + Duration::from_millis(200);
         engine.tick(t2, TargetWindowState::NotForeground, &mut sender);
         assert_eq!(sender.events.len(), 2);
         assert_eq!(sender.events[1], (77, KeySendMode::Foreground, 0x70, true, false));
 
-        // Window closes -> stops cleanly
+        // 窗口关闭 -> 安全停止并报告原因
         let t3 = t2 + Duration::from_millis(200);
         engine.tick(t3, TargetWindowState::Closed, &mut sender);
         assert!(!engine.is_running());
         assert!(engine.snapshot(t3).last_error.is_some());
+    }
+
+    #[test]
+    fn extreme_interval_and_duration_values_are_clamped_without_panic() {
+        let mut sender = MockKeySender::default();
+        let rules = vec![
+            rule(1, true, 0x70, 1e20, 1e15),
+            rule(2, true, 0x71, f64::INFINITY, f64::NAN),
+            rule(3, true, 0x72, -50.0, -1.0),
+        ];
+        let mut engine = KeyTimerEngine::new(KeySendMode::Foreground, rules);
+        let normalized = engine.rules();
+        assert_eq!(normalized[0].interval_secs, MAX_INTERVAL_SECS);
+        assert_eq!(normalized[0].duration_secs, MAX_DURATION_SECS);
+        assert_eq!(normalized[1].interval_secs, 0.0);
+        assert_eq!(normalized[1].duration_secs, 0.0);
+        assert_eq!(normalized[2].interval_secs, 0.0);
+        assert_eq!(normalized[2].duration_secs, 0.0);
+
+        engine.start(Some(99)).unwrap();
+        let t0 = Instant::now();
+        engine.tick(t0, TargetWindowState::Ready(99), &mut sender);
+        assert_eq!(sender.events.len(), 1);
+        let snap = engine.snapshot(t0);
+        assert_eq!(snap.statuses[0].total_ms, MAX_DURATION_MS);
+    }
+
+    #[test]
+    fn foreground_defers_trigger_while_physical_alt_is_held() {
+        let t0 = Instant::now();
+        let mut sender = MockKeySender::default();
+        sender.held_modifiers.insert(0x12); // 用户正按住物理 Alt
+
+        let mut engine = KeyTimerEngine::new(
+            KeySendMode::Foreground,
+            vec![rule(1, true, 0x73, 5.0, 0.0)], // F4
+        );
+        engine.start(Some(55)).unwrap();
+
+        // 只要物理 Alt 仍被按住，绝不触发 F4（避免 Alt+F4 关闭游戏）
+        engine.tick(t0, TargetWindowState::Ready(55), &mut sender);
+        assert!(sender.events.is_empty());
+
+        // 用户松开 Alt 后下一轮立即安全触发 F4
+        sender.held_modifiers.clear();
+        let t1 = t0 + Duration::from_millis(50);
+        engine.tick(t1, TargetWindowState::Ready(55), &mut sender);
+        assert_eq!(
+            sender.events,
+            vec![(55, KeySendMode::Foreground, 0x73, false, false)]
+        );
+    }
+
+    #[test]
+    fn same_vk_rules_share_hold_without_premature_keyup() {
+        let t0 = Instant::now();
+        let mut sender = MockKeySender::default();
+        // 规则 1：F1 每 0.2s 短按；规则 2：同一 F1 每 5s 按住 1.0s
+        let mut engine = KeyTimerEngine::new(
+            KeySendMode::Foreground,
+            vec![
+                rule(1, true, 0x70, 0.2, 0.0),
+                rule(2, true, 0x70, 5.0, 1.0),
+            ],
+        );
+        engine.start(Some(88)).unwrap();
+
+        // t=0ms: rule 1 down; t=50ms: rule 1 up (rule 2 尚未按下)
+        engine.tick(t0, TargetWindowState::Ready(88), &mut sender);
+        let t50 = t0 + Duration::from_millis(50);
+        engine.tick(t50, TargetWindowState::Ready(88), &mut sender);
+        assert_eq!(sender.events.len(), 2);
+        assert!(sender.events[1].3); // KeyUp
+
+        // t=100ms: rule 2 down (持续至 1100ms)
+        let t100 = t0 + Duration::from_millis(100);
+        engine.tick(t100, TargetWindowState::Ready(88), &mut sender);
+        assert_eq!(sender.events.len(), 3);
+        assert!(!sender.events[2].3); // KeyDown
+
+        // t=250ms: rule 1 再次触发；t=300ms: rule 1 结束短按，但因 rule 2 仍在按住 F1，不应提前抬键
+        let t250 = t0 + Duration::from_millis(250);
+        engine.tick(t250, TargetWindowState::Ready(88), &mut sender);
+        let t300 = t0 + Duration::from_millis(300);
+        engine.tick(t300, TargetWindowState::Ready(88), &mut sender);
+        assert!(
+            !sender.events[3..].iter().any(|e| e.3),
+            "should not emit KeyUp while sibling rule still holds F1"
+        );
+
+        // t=1100ms: rule 2 到期释放（且 rule 1 未处于按下状态），此时发出唯一一次 KeyUp
+        let t1100 = t0 + Duration::from_millis(1100);
+        engine.tick(t1100, TargetWindowState::Ready(88), &mut sender);
+        assert!(sender.events.last().unwrap().3);
     }
 }

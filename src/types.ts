@@ -1,3 +1,7 @@
+/**
+ * @fileoverview 前后端 IPC 状态与配置类型定义（与 Rust `src-tauri/src/models.rs` 保持严格对齐）。
+ */
+
 export type CaptureModePreference = "auto" | "print_window";
 
 export type MonitorStatus =
@@ -47,6 +51,7 @@ export interface ChatMessage {
 
 export type OcrDevice = "cpu" | "gpu";
 
+/** 监控管线完整状态快照，由后端 `monitor-state` 事件推送。 */
 export interface MonitorState {
   status: MonitorStatus;
   engineReady: boolean;
@@ -56,6 +61,8 @@ export interface MonitorState {
   gpuAvailable: boolean;
   gpuUnavailableReason: string | null;
   ocrProvider: string;
+  /** 短暂 OCR 引擎切换/自动降级通知，过期后自动消隐。 */
+  ocrNotice: string | null;
   window: WindowInfo | null;
   megaphone: MegaphoneMessage | null;
   captureBackend: string;
@@ -113,6 +120,7 @@ export interface KeyTimerRowStatus {
   label: string;
 }
 
+/** 计时按键引擎状态快照，由后端 `key-timer-state` 事件推送。 */
 export interface KeyTimerState {
   running: boolean;
   sendMode: KeySendMode;

@@ -1,4 +1,8 @@
-use std::sync::{Arc, Mutex, OnceLock};
+//! 双通道提示音控制器：喇叭 20 秒循环报警拥有高优先级，可打断并屏蔽同时到达的 2 秒聊天提示音。
+//!
+//! 内部采用单个常驻 `Condvar` 定时线程管理自动停音，避免每次响铃都新建 OS 线程与 150ms 空转轮询。
+
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MEGAPHONE_WAV_BYTES: &[u8] = include_bytes!("../sounds/megaphone_firework.wav");
@@ -19,8 +23,7 @@ impl AlarmKind {
     }
 }
 
-/// Packs a standard PCM WAV byte slice into 2-byte-aligned `u16` words (padding an odd trailing
-/// byte with 0) for Win32 `PlaySoundW(..., SND_MEMORY | SND_ASYNC)`.
+/// 将标准 PCM WAV 字节按小端序对齐为 `u16` 字切片，供 Win32 `PlaySoundW(..., SND_MEMORY)` 使用。
 pub fn wav_bytes_to_aligned_words(bytes: &[u8]) -> Vec<u16> {
     let mut words: Vec<u16> = bytes
         .chunks_exact(2)
@@ -46,18 +49,37 @@ fn chat_chime_wav_words() -> &'static Vec<u16> {
 struct AlarmInner {
     generation: u64,
     kind: Option<AlarmKind>,
+    deadline: Option<Instant>,
+    worker_started: bool,
+    shutdown: bool,
 }
 
-/// Thread-safe dual-tone audio controller where high-priority 20s megaphone alerts
-/// always take precedence over 2s chat chimes.
-#[derive(Debug, Default)]
+/// 线程安全的双优先级音频控制器，内部复用单一后台定时器线程负责到点自动静音。
+#[derive(Debug)]
 pub struct AlarmController {
-    inner: Arc<Mutex<AlarmInner>>,
+    shared: Arc<(Mutex<AlarmInner>, Condvar)>,
+}
+
+impl Default for AlarmController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AlarmController {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
+        cvar.notify_all();
+    }
 }
 
 impl AlarmController {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            shared: Arc::new((Mutex::new(AlarmInner::default()), Condvar::new())),
+        }
     }
 
     pub fn is_ringing(&self) -> bool {
@@ -65,7 +87,9 @@ impl AlarmController {
     }
 
     pub fn active_kind(&self) -> Option<AlarmKind> {
-        self.inner.lock().ok().and_then(|g| g.kind)
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.kind
     }
 
     pub fn trigger_megaphone_20s(&self) {
@@ -73,79 +97,109 @@ impl AlarmController {
     }
 
     pub fn trigger_chat_2s(&self) {
-        // chat_message.wav is ~1.94s; keep 2.3s window so audio device startup never clips the tail.
+        // chat_message.wav 时长约 1.94 秒，留出 2.3 秒窗口以防音频设备冷启动截断尾音。
         self.start_alarm(AlarmKind::Chat, Duration::from_millis(2300), false);
     }
 
     fn start_alarm(&self, kind: AlarmKind, duration: Duration, looped: bool) {
-        let gen = {
-            let mut guard = self.inner.lock().unwrap();
+        let should_spawn = {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if kind == AlarmKind::Chat && guard.kind == Some(AlarmKind::Megaphone) {
                 return;
             }
             guard.generation = guard.generation.wrapping_add(1);
             guard.kind = Some(kind);
-            guard.generation
+            guard.deadline = Instant::now().checked_add(duration);
+            let spawn = !guard.worker_started;
+            if spawn {
+                guard.worker_started = true;
+            }
+            cvar.notify_all();
+            spawn
         };
 
-        play_native_sound(kind, looped);
+        if should_spawn {
+            spawn_alarm_timer_worker(self.shared.clone());
+        }
 
-        let inner_ref = self.inner.clone();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            while started.elapsed() < duration {
-                let active = inner_ref
-                    .lock()
-                    .map(|g| g.generation == gen && g.kind.is_some())
-                    .unwrap_or(false);
-                if !active {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            let should_purge = inner_ref
-                .lock()
-                .map(|mut g| {
-                    if g.generation == gen {
-                        g.kind = None;
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if should_purge {
-                purge_native_sound();
-            }
-        });
+        play_native_sound(kind, looped);
     }
 
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        let was_active = {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.kind.is_some();
             guard.generation = guard.generation.wrapping_add(1);
             guard.kind = None;
+            guard.deadline = None;
+            cvar.notify_all();
+            active
+        };
+        if was_active {
+            purge_native_sound();
+        } else {
+            // 即便状态已归零仍调用一次静音，确保外部中断状态与系统音频通道严格一致。
+            purge_native_sound();
         }
-        purge_native_sound();
     }
 
     pub fn stop_kind(&self, target: AlarmKind) {
-        let should_purge = self
-            .inner
-            .lock()
-            .map(|mut g| {
-                if g.kind == Some(target) {
-                    g.generation = g.generation.wrapping_add(1);
-                    g.kind = None;
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
+        let should_purge = {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.kind == Some(target) {
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.kind = None;
+                guard.deadline = None;
+                cvar.notify_all();
+                true
+            } else {
+                false
+            }
+        };
         if should_purge {
             purge_native_sound();
         }
     }
+}
+
+fn spawn_alarm_timer_worker(shared: Arc<(Mutex<AlarmInner>, Condvar)>) {
+    std::thread::spawn(move || {
+        let (lock, cvar) = &*shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        loop {
+            if guard.shutdown {
+                return;
+            }
+
+            match (guard.kind, guard.deadline) {
+                (Some(_), Some(deadline)) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        guard.kind = None;
+                        guard.deadline = None;
+                        guard.generation = guard.generation.wrapping_add(1);
+                        // 必须先释放互斥锁再调用 Win32 停音 API，防止设备调用阻塞状态查询。
+                        drop(guard);
+                        purge_native_sound();
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        let wait_dur = deadline.saturating_duration_since(now);
+                        let (next_guard, _) = cvar
+                            .wait_timeout(guard, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                    }
+                }
+                _ => {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    });
 }
 
 fn play_native_sound(kind: AlarmKind, looped: bool) {
@@ -238,22 +292,35 @@ mod tests {
         controller.trigger_megaphone_20s();
         assert_eq!(controller.active_kind(), Some(AlarmKind::Megaphone));
 
-        // Chat chime must NOT preempt an active megaphone alarm
+        // 聊天提示音不得打断正在播放的喇叭报警
         controller.trigger_chat_2s();
         assert_eq!(controller.active_kind(), Some(AlarmKind::Megaphone));
 
-        // Stopping Chat should NOT cancel Megaphone; stopping Megaphone clears it
+        // 按类型停音隔离：停用 Chat 不应中止 Megaphone
         controller.stop_kind(AlarmKind::Chat);
         assert_eq!(controller.active_kind(), Some(AlarmKind::Megaphone));
         controller.stop_kind(AlarmKind::Megaphone);
         assert_eq!(controller.active_kind(), None);
 
-        // Megaphone CAN preempt an active Chat chime
+        // 高优先级喇叭允许打断聊天提示音
         controller.trigger_chat_2s();
         assert_eq!(controller.active_kind(), Some(AlarmKind::Chat));
         controller.trigger_megaphone_20s();
         assert_eq!(controller.active_kind(), Some(AlarmKind::Megaphone));
         controller.stop();
+        assert_eq!(controller.active_kind(), None);
+    }
+
+    #[test]
+    fn alarm_auto_expires_via_condvar_worker() {
+        let controller = AlarmController::new();
+        controller.start_alarm(AlarmKind::Chat, Duration::from_millis(45), false);
+        assert_eq!(controller.active_kind(), Some(AlarmKind::Chat));
+
+        let wait_start = Instant::now();
+        while controller.active_kind().is_some() && wait_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(controller.active_kind(), None);
     }
 }

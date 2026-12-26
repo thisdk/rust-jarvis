@@ -1,3 +1,10 @@
+//! OCR 公共运行时与模型路径解析。
+//!
+//! 关键兼容性设计：在同一进程中通过 `LoadLibraryExW` + `ort::init_from` 动态探测
+//! `ort-gpu/onnxruntime.dll` 是否能在当前 Windows 版本上成功加载 DirectML；
+//! 在 Win10 LTSC 2019 (1809) 等缺少 `dxcore.dll` 的环境下会自动卸载失败模块并无缝回退到
+//! 根目录纯 CPU `onnxruntime.dll`。
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -5,7 +12,7 @@ const DET_MODEL_FILE: &str = "ch_PP-OCRv5_mobile_det.onnx";
 const CLS_MODEL_FILE: &str = "ch_ppocr_mobile_v2.0_cls_infer.onnx";
 const REC_MODEL_FILE: &str = "ch_PP-OCRv5_rec_mobile_infer.onnx";
 
-/// Resolved filesystem paths to the three PaddleOCR v5 ONNX models.
+/// 三个 PaddleOCR v5 ONNX 模型文件的解析路径。
 #[derive(Debug, Clone)]
 pub struct ModelPaths {
     pub det: PathBuf,
@@ -13,7 +20,7 @@ pub struct ModelPaths {
     pub rec: PathBuf,
 }
 
-/// Runtime capability metadata discovered when initializing ONNX Runtime once per process.
+/// 进程级 ONNX Runtime 初始化完成后的能力与路径元信息。
 #[derive(Debug, Clone)]
 pub struct OcrRuntimeInfo {
     pub gpu_available: bool,
@@ -21,7 +28,7 @@ pub struct OcrRuntimeInfo {
     pub loaded_dll: Option<PathBuf>,
 }
 
-/// Locates the directory containing the three PaddleOCR ONNX model files.
+/// 按环境变量 -> 可执行文件同级目录 -> 开发工作目录的顺序查找 PaddleOCR 模型目录。
 pub fn find_models_dir() -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
@@ -74,9 +81,7 @@ fn has_all_models(dir: &Path) -> bool {
         && dir.join(REC_MODEL_FILE).is_file()
 }
 
-/// Initializes ONNX Runtime once per process, preferring the `ort-gpu/` DirectML runtime when
-/// compatible with the host Windows version and transparently falling back to root pure-CPU
-/// `onnxruntime.dll` (e.g. on Windows 10 LTSC 2019 without `dxcore.dll`).
+/// 进程内幂等初始化 ONNX Runtime（由 `OnceLock` 保证全局仅执行一次）。
 pub fn ensure_ort_initialized() -> Result<OcrRuntimeInfo, String> {
     static INIT: OnceLock<Result<OcrRuntimeInfo, String>> = OnceLock::new();
     INIT.get_or_init(init_ort_once).clone()
@@ -102,8 +107,14 @@ fn make_absolute(path: PathBuf) -> PathBuf {
     }
 }
 
+/// 预加载指定路径的 `onnxruntime.dll`，并返回 `(模块句柄, 是否导出 DirectML C API)`。
+///
+/// 当返回句柄的模块不被采用或初始化失败时，调用方应使用 `FreeLibrary` 释放句柄，
+/// 避免后续回退加载同名 `onnxruntime.dll` 时发生符号冲突。
 #[cfg(windows)]
-fn preload_ort_dll(path: &Path) -> Result<bool, String> {
+fn preload_ort_dll(
+    path: &Path,
+) -> Result<(windows::Win32::Foundation::HMODULE, bool), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::System::LibraryLoader::{
@@ -117,10 +128,10 @@ fn preload_ort_dll(path: &Path) -> Result<bool, String> {
         .chain(std::iter::once(0))
         .collect();
 
-    // Search order:
-    // 1. DLL's own directory (`ort-gpu/` for DirectML.dll & provider DLL)
-    // 2. Application root (`rust-jarvis.exe` dir for bundled MSVC CRT DLLs)
-    // 3. System default dirs (`System32` for `dxcore.dll` / `d3d12.dll`)
+    // 显式指定三重搜索顺序：
+    // 1. DLL 自身所在目录（确保 `ort-gpu/onnxruntime.dll` 优先找到同目录 DirectML.dll）
+    // 2. 应用程序根目录（找到随包分发的 VC++ 2015-2022 CRT 运行库）
+    // 3. 系统默认目录（System32 下的 dxcore.dll / d3d12.dll）
     let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
         | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
         | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
@@ -136,10 +147,7 @@ fn preload_ort_dll(path: &Path) -> Result<bool, String> {
                 Some(193) => "DLL 位数与程序不匹配或文件已损坏（需 64 位 x64 版本）",
                 _ => "系统不支持或组件加载失败",
             };
-            return Err(format!(
-                "加载 {} 失败: {hint} ({err})",
-                path.display()
-            ));
+            return Err(format!("加载 {} 失败: {hint} ({err})", path.display()));
         }
     };
 
@@ -151,7 +159,7 @@ fn preload_ort_dll(path: &Path) -> Result<bool, String> {
     }
     .is_some();
 
-    Ok(has_dml)
+    Ok((hmodule, has_dml))
 }
 
 #[cfg(windows)]
@@ -177,6 +185,8 @@ fn commit_ort_from(path: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn init_ort_once() -> Result<OcrRuntimeInfo, String> {
+    use windows::Win32::Foundation::FreeLibrary;
+
     if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
@@ -184,8 +194,11 @@ fn init_ort_once() -> Result<OcrRuntimeInfo, String> {
             if !abs.is_file() {
                 return Err(format!("找不到指定的 onnxruntime.dll: {trimmed}"));
             }
-            let has_dml = preload_ort_dll(&abs)?;
-            commit_ort_from(&abs)?;
+            let (hmod, has_dml) = preload_ort_dll(&abs)?;
+            if let Err(err) = commit_ort_from(&abs) {
+                let _ = unsafe { FreeLibrary(hmod) };
+                return Err(err);
+            }
             return Ok(OcrRuntimeInfo {
                 gpu_available: has_dml,
                 gpu_unavailable_reason: if has_dml {
@@ -206,15 +219,24 @@ fn init_ort_once() -> Result<OcrRuntimeInfo, String> {
     {
         let gpu_abs = make_absolute(gpu_dll);
         match preload_ort_dll(&gpu_abs) {
-            Ok(true) => {
-                commit_ort_from(&gpu_abs)?;
-                return Ok(OcrRuntimeInfo {
-                    gpu_available: true,
-                    gpu_unavailable_reason: None,
-                    loaded_dll: Some(gpu_abs),
-                });
-            }
-            Ok(false) => {
+            Ok((hmod, true)) => match commit_ort_from(&gpu_abs) {
+                Ok(()) => {
+                    return Ok(OcrRuntimeInfo {
+                        gpu_available: true,
+                        gpu_unavailable_reason: None,
+                        loaded_dll: Some(gpu_abs),
+                    });
+                }
+                Err(err) => {
+                    // DirectML 运行时加载成功但环境初始化失败：释放句柄后再回退根目录 CPU 版。
+                    let _ = unsafe { FreeLibrary(hmod) };
+                    gpu_reason = Some(format!(
+                        "初始化 DirectML GPU 运行时失败，已自动回退 CPU: {err}"
+                    ));
+                }
+            },
+            Ok((hmod, false)) => {
+                let _ = unsafe { FreeLibrary(hmod) };
                 gpu_reason = Some("ort-gpu/onnxruntime.dll 未导出 DirectML GPU 接口".to_string());
             }
             Err(err) => {
@@ -234,8 +256,11 @@ fn init_ort_once() -> Result<OcrRuntimeInfo, String> {
             "找不到 onnxruntime.dll，请将压缩包完整解压到同一目录后再运行".to_string()
         })?;
     let cpu_abs = make_absolute(cpu_dll);
-    let has_dml = preload_ort_dll(&cpu_abs)?;
-    commit_ort_from(&cpu_abs)?;
+    let (hmod, has_dml) = preload_ort_dll(&cpu_abs)?;
+    if let Err(err) = commit_ort_from(&cpu_abs) {
+        let _ = unsafe { FreeLibrary(hmod) };
+        return Err(err);
+    }
 
     Ok(OcrRuntimeInfo {
         gpu_available: has_dml,

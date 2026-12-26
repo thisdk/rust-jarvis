@@ -140,9 +140,12 @@ pub fn capture_client_print_window(hwnd_raw: isize) -> Result<RgbImage, String> 
         return Err("GetDIBits 读取像素失败".to_string());
     }
 
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in bgra.chunks_exact(4) {
-        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+    // 使用预分配固定切片 + chunks_exact 写入，消除逐像素 extend_from_slice 的边界检查与容量判断。
+    let mut rgb = vec![0u8; pixel_count * 3];
+    for (dst, px) in rgb.chunks_exact_mut(3).zip(bgra.chunks_exact(4)) {
+        dst[0] = px[2];
+        dst[1] = px[1];
+        dst[2] = px[0];
     }
 
     RgbImage::from_raw(w as u32, h as u32, rgb)
@@ -189,6 +192,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             return Ok(());
         }
 
+        // 将像素解包频率限制在约 2 FPS（450ms 间隔），避免在 60FPS 游戏画面下做无谓拷贝。
         if let Some(prev) = self.last_grab {
             if prev.elapsed() < Duration::from_millis(450) {
                 return Ok(());
@@ -206,28 +210,40 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         let (cx, cy, cw, ch) =
             resolve_client_crop_in_frame(get_client_frame_geometry(self.hwnd), fw, fh);
 
-        let mut rgb = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
+        let cw_usize = cw as usize;
+        let ch_usize = ch as usize;
+        if cw_usize == 0 || ch_usize == 0 {
+            return Ok(());
+        }
         let frame_stride = (fw as usize) * 4;
-        for row in cy..(cy + ch) {
-            let row_start = (row as usize) * frame_stride + (cx as usize) * 4;
-            let row_end = row_start + (cw as usize) * 4;
-            if row_end > rgba.len() {
-                break;
-            }
-            for px in rgba[row_start..row_end].chunks_exact(4) {
-                rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+        let dst_row_bytes = cw_usize * 3;
+        let last_row_end =
+            (cy as usize + ch_usize - 1) * frame_stride + (cx as usize + cw_usize) * 4;
+        if last_row_end > rgba.len() {
+            return Ok(());
+        }
+
+        let mut rgb = vec![0u8; dst_row_bytes * ch_usize];
+        for (row_idx, dst_row) in rgb.chunks_exact_mut(dst_row_bytes).enumerate() {
+            let src_start = (cy as usize + row_idx) * frame_stride + (cx as usize) * 4;
+            let src_end = src_start + cw_usize * 4;
+            for (dst_px, src_px) in dst_row
+                .chunks_exact_mut(3)
+                .zip(rgba[src_start..src_end].chunks_exact(4))
+            {
+                dst_px[0] = src_px[0];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[2];
             }
         }
 
-        if rgb.len() == (cw as usize) * (ch as usize) * 3 {
-            if let Some(img) = RgbImage::from_raw(cw, ch, rgb) {
-                self.frame_seq = self.frame_seq.wrapping_add(1);
-                let shared = Arc::new(img);
-                if let Ok(mut guard) = self.latest.lock() {
-                    *guard = Some((self.frame_seq, shared));
-                }
-                self.last_grab = Some(Instant::now());
+        if let Some(img) = RgbImage::from_raw(cw, ch, rgb) {
+            self.frame_seq = self.frame_seq.wrapping_add(1);
+            let shared = Arc::new(img);
+            if let Ok(mut guard) = self.latest.lock() {
+                *guard = Some((self.frame_seq, shared));
             }
+            self.last_grab = Some(Instant::now());
         }
 
         Ok(())
